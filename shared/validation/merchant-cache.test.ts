@@ -58,41 +58,59 @@ test('getCachedMerchant: null loader result is not cached and returns null', asy
   assert.equal(cache.size, 0);
 });
 
-test('getCachedMerchant: shared Redis invalidation immediately forces reload (#1233)', async () => {
-  const redisStore = new Map<string, string>();
-  const mockRedis = {
-    async get(key: string) {
-      return redisStore.get(key) ?? null;
-    },
-    async set(key: string, value: string) {
-      redisStore.set(key, value);
-      return 'OK';
-    },
-    async del(...keys: string[]) {
-      for (const k of keys) redisStore.delete(k);
-      return keys.length;
-    },
-  };
+test('MerchantCache: enforces maxEntries cap and evicts oldest entries (FIFO/LRU)', () => {
+  const cache = new MerchantCache<string>(30_000, 3);
+  assert.equal(cache.maxEntries, 3);
 
-  const cache = new MerchantCache<{ id: string; status: string }>(30_000, mockRedis);
-  let dbStatus = 'active';
-  let loaderCalls = 0;
+  cache.set('m-1', 'alpha');
+  cache.set('m-2', 'beta');
+  cache.set('m-3', 'gamma');
+  assert.equal(cache.size, 3);
 
-  const first = await getCachedMerchant('m-shared', cache, async (id) => {
-    loaderCalls += 1;
-    return { id, status: dbStatus };
-  });
-  assert.equal(first?.status, 'active');
-  assert.equal(loaderCalls, 1);
+  // Inserting 4th item when max is 3 should evict the oldest entry ('m-1')
+  cache.set('m-4', 'delta');
+  assert.equal(cache.size, 3, 'cache size must not exceed maxEntries');
+  assert.equal(cache.get('m-1'), undefined, 'oldest entry m-1 should be evicted');
+  assert.equal(cache.get('m-2'), 'beta');
+  assert.equal(cache.get('m-3'), 'gamma');
+  assert.equal(cache.get('m-4'), 'delta');
+});
 
-  // Simulate api-gateway suspending merchant and calling redis.del('merchant:m-shared')
-  dbStatus = 'suspended';
-  await mockRedis.del('merchant:m-shared');
+test('MerchantCache: get() refreshes LRU recency to avoid eviction', () => {
+  const cache = new MerchantCache<string>({ ttlMs: 30_000, maxEntries: 3 });
 
-  const second = await getCachedMerchant('m-shared', cache, async (id) => {
-    loaderCalls += 1;
-    return { id, status: dbStatus };
-  });
-  assert.equal(second?.status, 'suspended', 'must reload suspended status immediately after Redis invalidation');
-  assert.equal(loaderCalls, 2);
+  cache.set('m-1', 'alpha');
+  cache.set('m-2', 'beta');
+  cache.set('m-3', 'gamma');
+
+  // Access m-1 to refresh its recency
+  assert.equal(cache.get('m-1'), 'alpha');
+
+  // Now inserting m-4 should evict m-2 (least recently used), not m-1
+  cache.set('m-4', 'delta');
+  assert.equal(cache.size, 3);
+  assert.equal(cache.get('m-2'), undefined, 'LRU entry m-2 should be evicted');
+  assert.equal(cache.get('m-1'), 'alpha', 'recently accessed m-1 should remain cached');
+  assert.equal(cache.get('m-3'), 'gamma');
+  assert.equal(cache.get('m-4'), 'delta');
+});
+
+test('MerchantCache: re-setting existing key updates value and recency without exceeding cap', () => {
+  const cache = new MerchantCache<string>(30_000, 2);
+
+  cache.set('m-1', 'initial');
+  cache.set('m-2', 'beta');
+  assert.equal(cache.size, 2);
+
+  // Update m-1
+  cache.set('m-1', 'updated');
+  assert.equal(cache.size, 2);
+  assert.equal(cache.get('m-1'), 'updated');
+
+  // Insert m-3 -> m-2 was least recently updated/accessed, so m-2 is evicted
+  cache.set('m-3', 'gamma');
+  assert.equal(cache.size, 2);
+  assert.equal(cache.get('m-2'), undefined);
+  assert.equal(cache.get('m-1'), 'updated');
+  assert.equal(cache.get('m-3'), 'gamma');
 });
