@@ -83,7 +83,9 @@ test('webhook creation and deletion invalidate the cache', async (t) => {
       method: 'POST',
       url: '/api/webhooks',
       headers: { 'x-service-token': process.env.INTER_SERVICE_SECRET || 'test-secret-that-is-at-least-16-chars' },
-      payload: { url: 'https://example.com/webhook' }
+      // A public IP literal (#1245's SSRF check now runs on registration)
+      // so this test never depends on live DNS resolution.
+      payload: { url: 'https://93.184.216.34/webhook' }
     });
     
     t.equal(res.statusCode, 201, 'POST /api/webhooks succeeds');

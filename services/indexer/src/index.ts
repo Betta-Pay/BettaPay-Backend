@@ -1661,6 +1661,28 @@ fastify.post(
   { preValidation: [fastify.serviceAuth] },
   async (request, reply) => {
     const { url, headers } = WebhookBody.parse(request.body);
+
+    // #1245 — WebhookUrlSchema only checks the hostname string pattern (and
+    // only in production). Reuse the same full DNS-resolving SSRF check the
+    // test-ping endpoint already applies (#900/#1079) so registration can't
+    // be used to point a webhook at a private, loopback, link-local, or
+    // cloud-metadata target via DNS rebinding or an IPv4-mapped IPv6
+    // literal. There is no host allowlist for registration itself (any
+    // public host is a legitimate webhook target), so "*" is passed to
+    // satisfy validateWebhookTestTarget's allowlist check without
+    // restricting which public hosts may be registered.
+    const targetValidation = await validateWebhookTestTarget(url, ["*"]);
+    if (!targetValidation.allowed) {
+      return reply.code(400).send(
+        createErrorResponse(
+          ErrorCodes.VALIDATION_ERROR,
+          targetValidation.reason ?? "Webhook URL is not allowed",
+          undefined,
+          request.id,
+        ),
+      );
+    }
+
     const sub = await prisma.$transaction(async (tx) => {
       const created = await tx.webhookSubscription.create({
         data: {
