@@ -2552,8 +2552,53 @@ export async function cleanupOldEvents(
     (where as any).id = { notIn: activeEventIds };
   }
 
+  // IndexedEventWebhookDelivery.indexedEventId has no FK/cascade to
+  // IndexedEvent (#1246) — deleted in batches, and before the events
+  // themselves, so an interrupted cleanup never leaves a delivery row
+  // pointing at an id that's already gone.
+  await deleteOrphanedWebhookDeliveriesFor(where);
+
   const { count } = await prisma.indexedEvent.deleteMany({ where });
   return count;
+}
+
+/** @internal exported for testing only */
+export const WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE = 500;
+
+/**
+ * Deletes every IndexedEventWebhookDelivery row whose indexedEventId matches
+ * an IndexedEvent about to be pruned by `where`, in fixed-size batches so a
+ * large retention sweep never issues one unbounded delete.
+ *
+ * @internal exported for testing only
+ */
+export async function deleteOrphanedWebhookDeliveriesFor(
+  where: Prisma.IndexedEventWhereInput,
+): Promise<number> {
+  let totalDeleted = 0;
+  let skip = 0;
+  for (;;) {
+    // The matching IndexedEvent rows are not deleted until after this loop
+    // finishes, so the underlying set is stable across pages and offset
+    // paging here is safe (unlike a scan interleaved with deletes).
+    const page = await prisma.indexedEvent.findMany({
+      where,
+      select: { id: true },
+      orderBy: { id: "asc" },
+      skip,
+      take: WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE,
+    });
+    if (page.length === 0) break;
+    skip += page.length;
+
+    const { count } = await prisma.indexedEventWebhookDelivery.deleteMany({
+      where: { indexedEventId: { in: page.map((e) => e.id) } },
+    });
+    totalDeleted += count;
+
+    if (page.length < WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE) break;
+  }
+  return totalDeleted;
 }
 
 export async function runCleanupJob(data?: {
