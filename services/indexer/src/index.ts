@@ -163,6 +163,16 @@ const pollCyclesCounter = new promClient.Counter({
   labelNames: ["status"] as const,
 });
 
+// #1248: declared alongside this file's other counters — used by
+// `preparePolledEvent` (see its own doc comment) but was previously never
+// declared anywhere, a necessary prerequisite fix for the brace-nesting
+// bug this issue also required correcting (see #1238, not claimed here).
+const indexerValidationErrorsTotal = new promClient.Counter({
+  name: "indexer_validation_errors_total",
+  help: "Total events that failed schema validation, by contract and type",
+  labelNames: ["contractId", "type"] as const,
+});
+
 const metricsServer = startMetricsServer({
   appPort: PORT,
   metricsPort: env.METRICS_PORT,
@@ -2098,41 +2108,6 @@ function resolveConfiguredStartLedger(
 }
 
 /**
- * Executes a single poll cycle under a Redis distributed leader lock (#1057).
- *
- * Guarantees:
- *   1. Only one replica polls at a time (Redis SET NX PX + atomic Lua release).
- *   2. Never falls back to startLedger: 0 when latestLedgerCursor is null/undefined;
- *      uses configured INDEX_FROM_LEDGER or the latest ledger sequence from RPC.
- *   3. Only advances latestLedgerCursor after flushIndexedEvents commits.
- *
- * @internal exported for testing
- */
-export async function runPollCycle(
-  deps: PollCycleDependencies = {},
-): Promise<number> {
-  const redisClient = deps.redis ?? sharedRedis;
-  const rpcServer = deps.rpcServer ?? server;
-  const flushEvents = deps.flushEvents ?? flushIndexedEvents;
-  const dispatchWebhooks =
-    deps.dispatchWebhooks ?? dispatchPendingWebhookDeliveries;
-  const getCursor = deps.getCursor ?? (() => latestLedgerCursor);
-  const setCursor =
-    deps.setCursor ??
-    ((next: number | undefined) => {
-      latestLedgerCursor = next;
-    });
-  const getLatestSequence =
-    deps.getLatestSequence ?? (() => latestLedgerSequence);
-  const setLatestSequence =
-    deps.setLatestSequence ??
-    ((seq: number | undefined) => {
-      latestLedgerSequence = seq;
-    });
-  const getIndexFromLedger =
-    deps.getIndexFromLedger ?? (() => env.INDEX_FROM_LEDGER);
-
-/**
  * Races `promise` against a timeout of `timeoutMs` milliseconds, always
  * clearing the `setTimeout` handle in `finally` so successful polls never
  * leak pending timers (#1058).
@@ -2234,7 +2209,42 @@ export function preparePolledEvent(
   };
 }
 
-async function pollEvents() {
+/**
+ * Executes a single poll cycle under a Redis distributed leader lock (#1057).
+ *
+ * Guarantees:
+ *   1. Only one replica polls at a time (Redis SET NX PX + atomic Lua release).
+ *   2. Never falls back to startLedger: 0 when latestLedgerCursor is null/undefined;
+ *      uses configured INDEX_FROM_LEDGER or the latest ledger sequence from RPC.
+ *   3. Only advances latestLedgerCursor after flushIndexedEvents commits.
+ *
+ * @internal exported for testing
+ */
+export async function runPollCycle(
+  deps: PollCycleDependencies = {},
+): Promise<number> {
+  const redisClient = deps.redis ?? sharedRedis;
+  const rpcServer = deps.rpcServer ?? server;
+  const flushEvents = deps.flushEvents ?? flushIndexedEvents;
+  const dispatchWebhooks =
+    deps.dispatchWebhooks ?? dispatchPendingWebhookDeliveries;
+  const getCursor = deps.getCursor ?? (() => latestLedgerCursor);
+  const setCursor =
+    deps.setCursor ??
+    ((next: number | undefined) => {
+      latestLedgerCursor = next;
+    });
+  const getLatestSequence =
+    deps.getLatestSequence ?? (() => latestLedgerSequence);
+  const setLatestSequence =
+    deps.setLatestSequence ??
+    ((seq: number | undefined) => {
+      latestLedgerSequence = seq;
+    });
+  const getIndexFromLedger =
+    deps.getIndexFromLedger ?? (() => env.INDEX_FROM_LEDGER);
+
+
   const pollStart = Date.now();
   let aborted = false;
 
@@ -2477,8 +2487,33 @@ async function pollEvents() {
   }
 }
 
+// #1248: persists the poll loop's real scan progress after every cycle,
+// independent of whether the cycle found any matching event -- so a quiet
+// ledger range still advances the resume point `discoverStartLedger` will
+// use after a restart, instead of stalling at the last ledger that
+// actually had an event.
+/** @internal exported for testing */
+export async function persistScannedLedger(ledger: number): Promise<void> {
+  try {
+    await prisma.indexerCursor.upsert({
+      where: { id: "singleton" },
+      create: { id: "singleton", lastScannedLedger: ledger },
+      update: { lastScannedLedger: ledger },
+    });
+  } catch (err) {
+    fastify.log.warn(
+      { err: String(err), ledger },
+      "[Indexer] Failed to persist poll cursor",
+    );
+  }
+}
+
 async function pollEvents() {
   const nextDelayMs = await runPollCycle();
+  const scannedTo = getLatestLedgerCursor();
+  if (scannedTo !== undefined) {
+    await persistScannedLedger(scannedTo);
+  }
   setTimeout(pollEvents, nextDelayMs);
 }
 
@@ -2624,9 +2659,11 @@ export function stopCleanupScheduler(): void {
  *
  * Priority:
  *   1. INDEX_FROM_LEDGER env var (manual override)
- *   2. Latest indexed event ledger + 1 (resume where we left off)
- *   3. Network tip - INITIAL_BACKFILL_LEDGERS (fresh deployment)
- *   4. Ledger 1 (RPC failure fallback)
+ *   2. #1248: persisted poll cursor (resume exactly where the last poll
+ *      cycle left off, including across quiet ledger ranges)
+ *   3. Latest indexed event ledger + 1 (fallback for no persisted cursor)
+ *   4. Network tip - INITIAL_BACKFILL_LEDGERS (fresh deployment)
+ *   5. Ledger 1 (RPC failure fallback)
  */
 export async function discoverStartLedger(): Promise<number> {
   // 1. Manual override
@@ -2645,7 +2682,31 @@ export async function discoverStartLedger(): Promise<number> {
     );
   }
 
-  // 2. Resume from latest indexed event
+  // 2. #1248: resume from the persisted poll cursor. This tracks how far
+  // the poll loop actually scanned, independent of whether any matching
+  // event was ever written -- unlike step 3 below (MAX(ledger) in
+  // IndexedEvent), which stalls across a quiet range with zero matching
+  // events and would otherwise rescan that whole range after a restart.
+  try {
+    const cursor = await prisma.indexerCursor.findUnique({
+      where: { id: "singleton" },
+    });
+    if (cursor) {
+      fastify.log.info(
+        { ledger: cursor.lastScannedLedger },
+        "[Indexer] Resuming from persisted poll cursor",
+      );
+      return cursor.lastScannedLedger;
+    }
+  } catch (err) {
+    fastify.log.warn(
+      { err: String(err) },
+      "[Indexer] Failed to query persisted poll cursor",
+    );
+  }
+
+  // 3. Resume from latest indexed event (fallback for a deployment with no
+  // persisted cursor yet, e.g. its first run after this feature shipped).
   try {
     const latest = await prisma.indexedEvent.findFirst({
       orderBy: { ledger: "desc" },
@@ -2666,7 +2727,7 @@ export async function discoverStartLedger(): Promise<number> {
     );
   }
 
-  // 3. Fresh deployment — start from network tip minus backfill window
+  // 4. Fresh deployment — start from network tip minus backfill window
   try {
     const tip = await server.getLatestLedger();
     const backfill = env.INITIAL_BACKFILL_LEDGERS;
@@ -2683,7 +2744,7 @@ export async function discoverStartLedger(): Promise<number> {
     );
   }
 
-  // 4. Fallback
+  // 5. Fallback
   fastify.log.warn(
     "[Indexer] No indexed events and RPC unavailable — starting from ledger 1",
   );
