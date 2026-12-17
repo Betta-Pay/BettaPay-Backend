@@ -218,7 +218,10 @@ export const EnvSchema = z
       .string()
       .min(32, "ADMIN_API_KEY must be at least 32 characters")
       .optional(),
-    GOOGLE_CLIENT_ID: z.string().min(1, "GOOGLE_CLIENT_ID is required"),
+    // Required only for api-gateway (Google OAuth login) — see the
+    // per-service check in validateEnv (#1254). Other services never read
+    // this, so it must not be forced on them.
+    GOOGLE_CLIENT_ID: z.string().min(1).optional(),
 
     // Google OAuth — optional comma-separated list of allowed email domains.
     // When set, only emails from these domains can authenticate.
@@ -681,7 +684,22 @@ function formatEnvIssue(
   return `  ${path}: ${issue.message}${detail}`;
 }
 
-export function validateEnv(env: Record<string, unknown>): Env {
+// Which service is validating its environment (#1254). Fields that only one
+// service actually reads (GOOGLE_CLIENT_ID today) are optional in the base
+// EnvSchema and enforced here instead, per service, so fx-engine,
+// settlement-engine, and indexer are never forced to configure secrets they
+// never use. Defaults to "api-gateway" — the strictest option — so any
+// existing caller that doesn't pass `service` keeps its current behavior.
+export type ServiceName = "api-gateway" | "fx-engine" | "settlement-engine" | "indexer";
+
+const SERVICE_SPECIFIC_REQUIRED_KEYS: Record<ServiceName, readonly (keyof Env)[]> = {
+  "api-gateway": ["GOOGLE_CLIENT_ID"],
+  "fx-engine": [],
+  "settlement-engine": [],
+  indexer: [],
+};
+
+export function validateEnv(env: Record<string, unknown>, service: ServiceName = "api-gateway"): Env {
   const { origins, error: originsError } = resolveAllowedOrigins(env);
   if (originsError) {
     throw new Error(
@@ -691,6 +709,18 @@ export function validateEnv(env: Record<string, unknown>): Env {
 
   try {
     const parsed = EnvSchema.parse(env);
+
+    const missingServiceKeys = SERVICE_SPECIFIC_REQUIRED_KEYS[service].filter((key) => {
+      const value = parsed[key as keyof typeof parsed];
+      return value === undefined || value === "";
+    });
+    if (missingServiceKeys.length > 0) {
+      throw new Error(
+        `\n[BettaPay] Invalid or missing environment variables:\n${missingServiceKeys
+          .map((key) => `  ${String(key)}: is required for ${service}`)
+          .join("\n")}\n`,
+      );
+    }
 
     const contractIds = (parsed.CONTRACT_IDS ?? parsed.SETTLEMENT_CONTRACT_ID)
       .split(",")
@@ -770,9 +800,10 @@ export function reportValidationConfigIssue(
 export function validateEnvOrExit(
   env: Record<string, unknown>,
   log?: { error(obj: unknown, msg: string): void },
+  service?: ServiceName,
 ): Env {
   try {
-    return validateEnv(env);
+    return validateEnv(env, service);
   } catch (error) {
     reportValidationConfigIssue(
       error instanceof Error ? error.message : String(error),

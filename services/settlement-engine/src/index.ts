@@ -158,7 +158,7 @@ import { buildPaginationMeta } from '@bettapay/shared-types';
 
 
 
-const env = validateEnvOrExit(process.env);
+const env = validateEnvOrExit(process.env, undefined, "settlement-engine");
 const PORT = Number(process.env.PORT ?? '3001');
 const startTime = Date.now();
 const SERVICE_VERSION = readServiceVersion(import.meta.url);

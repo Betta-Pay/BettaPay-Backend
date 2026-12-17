@@ -620,7 +620,7 @@ export const paymentEventsRouteSchema = {
 // (cors.ts, webhookSchema.ts) rather than being duplicated ad-hoc here.
 const { isProduction } = createValidationContext();
 
-const env = validateEnvOrExit(process.env);
+const env = validateEnvOrExit(process.env, undefined, "api-gateway");
 const updateMerchantSettingsBody = createUpdateMerchantSettingsBody(env.NODE_ENV);
 const PORT = Number(process.env.PORT ?? "3000");
 const startTime = Date.now();
