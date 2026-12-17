@@ -20,7 +20,6 @@ import { Queue, Worker, QueueEvents } from "bullmq";
 import {
   createWebhookQueue,
   createWebhookWorker,
-  WEBHOOK_DEFAULTS,
   type WebhookJobData,
 } from "@bettapay/webhook-delivery";
 import { closeWorkerWithTimeout, trackActiveJob } from "@bettapay/worker-shutdown";
@@ -43,6 +42,7 @@ import {
   EVENT_TYPES,
   WebhookUrlSchema,
   WebhookHeadersSchema,
+  StellarAddressSchema,
   buildPrismaConnectionUrl,
   connectWithRetry,
   createLoggerOptions,
@@ -155,6 +155,12 @@ const eventsFetchedCounter = new promClient.Counter({
   name: "indexer_events_fetched_total",
   help: "Total events fetched per contract",
   labelNames: ["contractId"] as const,
+});
+
+const indexerValidationErrorsTotal = new promClient.Counter({
+  name: "indexer_validation_errors_total",
+  help: "Total events that failed schema validation and were dead-lettered",
+  labelNames: ["contractId", "type"] as const,
 });
 
 const pollCyclesCounter = new promClient.Counter({
@@ -304,15 +310,6 @@ export function calculateBackoffAfterError(err: unknown): number {
 // previous inline implementation are picked up without data loss (migration
 // safety — see shared/webhook-delivery/index.ts for details).
 export const webhookQueue = createWebhookQueue("indexer-webhooks", sharedRedis);
-// Ensure only one webhook worker is created to prevent duplicate deliveries
-export const webhookWorker = createWebhookWorker("indexer-webhooks", sharedRedis, {
-  logger: {
-    info: (obj, msg) => fastify.log.info(obj, msg),
-    warn: (obj, msg) => fastify.log.warn(obj, msg),
-    error: (obj, msg) => fastify.log.error(obj, msg),
-  },
-});
-const getActiveWebhookJob = trackActiveJob(webhookWorker);
 
 // ── Dead-letter queue (DLQ) for webhooks that exhaust all retries (#354) ─────
 // The queue relies on the unconditionally initialized canonical sharedRedis client
@@ -354,29 +351,22 @@ export function buildDeadLetterPayload(
   };
 }
 
-webhookWorker.on("failed", async (job, err) => {
-  if (
-    !job ||
-    job.attemptsMade < (job.opts.attempts ?? WEBHOOK_DEFAULTS.attempts)
-  )
-    return;
-  // All retries exhausted — move to DLQ with signingSecret stripped (#1064)
-  try {
-    await dlqQueue.add(
-      "failed-delivery",
-      buildDeadLetterPayload(job, err) as any,
-    );
-    fastify.log.warn(
-      { jobId: job.id, url: job.data.url },
-      "[Indexer] Webhook moved to dead-letter queue after all retries",
-    );
-  } catch (dlqErr) {
-    fastify.log.error(
-      { err: dlqErr },
-      "[Indexer] Failed to enqueue job to DLQ",
-    );
-  }
+// Ensure only one webhook worker is created to prevent duplicate deliveries.
+// #1241: `redis` enables the shared package's own in-flight/sent dedup
+// (webhook_inflight:{eventId} / webhook_sent:{eventId}), matching
+// settlement-engine's identical call; `deadLetterQueue` hands permanently
+// failed jobs to the shared "failed" handler instead of the indexer
+// re-implementing the same archive-with-secret-stripped logic itself.
+export const webhookWorker = createWebhookWorker("indexer-webhooks", sharedRedis, {
+  logger: {
+    info: (obj, msg) => fastify.log.info(obj, msg),
+    warn: (obj, msg) => fastify.log.warn(obj, msg),
+    error: (obj, msg) => fastify.log.error(obj, msg),
+  },
+  redis: sharedRedis,
+  deadLetterQueue: dlqQueue,
 });
+const getActiveWebhookJob = trackActiveJob(webhookWorker);
 
 // #386 — exponential backoff retry strategy
 const redisHealth = createRedisClient(env.REDIS_URL, fastify.log);
@@ -450,7 +440,18 @@ export interface ReplayJobData {
 export interface ReplayJobDeps {
   rpcServer?: Pick<typeof server, "getEvents">;
   chunkSize?: number;
+  redis?: PollLeaderLockClient;
 }
+
+/**
+ * Distributed lock so at most one replica runs a replay job at a time
+ * (#1249) — BullMQ's own per-job lock only renews while the worker process
+ * that claimed the job stays alive; a long replay can outlive it and get
+ * re-picked-up as "stalled" by another replica while the first is still
+ * running, double-processing the same ledger range.
+ */
+const REPLAY_LEADER_LOCK_KEY = "lock:indexer:replay-job";
+const REPLAY_LEADER_LOCK_TTL_MS = 60_000;
 
 /** @internal exported for testing only */
 export async function runReplayJob(
@@ -462,6 +463,29 @@ export async function runReplayJob(
   const rpcServer = deps.rpcServer ?? server;
   const chunkSize = deps.chunkSize ?? REPLAY_CHUNK_SIZE;
   const totalLedgers = toLedger - fromLedger + 1;
+  const redisClient = deps.redis ?? sharedRedis;
+
+  const lockToken = crypto.randomUUID();
+  const lockRes = await redisClient.set(
+    REPLAY_LEADER_LOCK_KEY,
+    lockToken,
+    "PX",
+    REPLAY_LEADER_LOCK_TTL_MS,
+    "NX",
+  );
+  if (lockRes !== "OK") {
+    fastify.log.warn(
+      { jobId },
+      "[Indexer] Replay leader lock held by another replica — skipping",
+    );
+    await updateReplayProgress(jobId, {
+      totalLedgers,
+      processedLedgers: 0,
+      status: "failed",
+      error: "Another replica is already running a replay job",
+    });
+    return;
+  }
 
   await updateReplayProgress(jobId, {
     totalLedgers,
@@ -640,11 +664,15 @@ export async function runReplayJob(
         }
 
         const lastEvt = response.events[response.events.length - 1];
-        if (
-          reachedPastToLedger ||
-          lastEvt.ledger > toLedger ||
-          response.events.length < chunkSize
-        ) {
+        // #1249: a page shorter than `chunkSize` used to be treated as "the
+        // whole replay for this contract is done," which silently skipped
+        // every ledger after a sparse page that happened to land before
+        // `toLedger`. Only events actually past `toLedger` (reachedPastToLedger)
+        // end the replay outright; a short page just means nothing more is
+        // available at the *current* query position, so we advance ledgerCursor
+        // and keep querying — the same fallback already used when the RPC
+        // gives no cursor to continue with.
+        if (reachedPastToLedger) {
           break;
         }
 
@@ -655,6 +683,9 @@ export async function runReplayJob(
             : undefined;
 
         if (nextRpcCursor && nextRpcCursor !== rpcCursor) {
+          // More data at this exact position — keep paginating via cursor so
+          // a ledger with more events than `chunkSize` is never split and
+          // skipped (#1054, #1249).
           rpcCursor = nextRpcCursor;
         } else {
           rpcCursor = undefined;
@@ -685,6 +716,15 @@ export async function runReplayJob(
       error: errMsg,
     });
     throw err;
+  } finally {
+    await redisClient
+      .eval(RELEASE_POLL_LOCK_SCRIPT, 1, REPLAY_LEADER_LOCK_KEY, lockToken)
+      .catch((releaseErr) => {
+        fastify.log.warn(
+          { err: releaseErr },
+          "[Indexer] Failed to release replay leader lock",
+        );
+      });
   }
 }
 
@@ -1653,6 +1693,9 @@ fastify.post(
 // keys, auth tokens, etc.) sent with every delivery attempt, including retries.
 const WebhookBody = z.object({
   url: WebhookUrlSchema,
+  merchantId: StellarAddressSchema,
+  // Caller-supplied signing secret, or omitted to have one generated (#1242).
+  signingSecret: z.string().min(16).optional(),
   headers: WebhookHeadersSchema.optional(),
 });
 
@@ -1660,12 +1703,21 @@ fastify.post(
   "/api/webhooks",
   { preValidation: [fastify.serviceAuth] },
   async (request, reply) => {
-    const { url, headers } = WebhookBody.parse(request.body);
+    const { url, merchantId, signingSecret, headers } = WebhookBody.parse(
+      request.body,
+    );
+    // Standard UUID v4, not the legacy "wh_"-prefixed id — the gateway
+    // validates subscriptionId as a UUID (#1242).
+    const id = crypto.randomUUID();
+    const plaintextSecret = signingSecret ?? crypto.randomBytes(32).toString("hex");
     const sub = await prisma.$transaction(async (tx) => {
       const created = await tx.webhookSubscription.create({
         data: {
-          id: "wh_" + crypto.randomUUID().replace(/-/g, ""),
+          id,
           url,
+          merchantId,
+          // Encrypted at rest, same as every other signingSecret write (#617).
+          signingSecret: encryptField(plaintextSecret),
           headers: headers ?? undefined,
         },
       });
@@ -1673,14 +1725,16 @@ fastify.post(
         "webhook.registered",
         "webhook",
         created.id,
-        { before: null, after: created },
+        // Never write the (encrypted) secret into the audit trail.
+        { before: null, after: { ...created, signingSecret: undefined } },
         request,
         tx as unknown as Parameters<typeof logAuditEvent>[5],
       );
       return created;
     });
     cacheState.subscriptions = null; // Invalidate cache
-    return reply.code(201).send(sub);
+    // The plaintext secret is only ever shown here, at creation time.
+    return reply.code(201).send({ ...sub, signingSecret: plaintextSecret });
   },
 );
 
@@ -2098,41 +2152,6 @@ function resolveConfiguredStartLedger(
 }
 
 /**
- * Executes a single poll cycle under a Redis distributed leader lock (#1057).
- *
- * Guarantees:
- *   1. Only one replica polls at a time (Redis SET NX PX + atomic Lua release).
- *   2. Never falls back to startLedger: 0 when latestLedgerCursor is null/undefined;
- *      uses configured INDEX_FROM_LEDGER or the latest ledger sequence from RPC.
- *   3. Only advances latestLedgerCursor after flushIndexedEvents commits.
- *
- * @internal exported for testing
- */
-export async function runPollCycle(
-  deps: PollCycleDependencies = {},
-): Promise<number> {
-  const redisClient = deps.redis ?? sharedRedis;
-  const rpcServer = deps.rpcServer ?? server;
-  const flushEvents = deps.flushEvents ?? flushIndexedEvents;
-  const dispatchWebhooks =
-    deps.dispatchWebhooks ?? dispatchPendingWebhookDeliveries;
-  const getCursor = deps.getCursor ?? (() => latestLedgerCursor);
-  const setCursor =
-    deps.setCursor ??
-    ((next: number | undefined) => {
-      latestLedgerCursor = next;
-    });
-  const getLatestSequence =
-    deps.getLatestSequence ?? (() => latestLedgerSequence);
-  const setLatestSequence =
-    deps.setLatestSequence ??
-    ((seq: number | undefined) => {
-      latestLedgerSequence = seq;
-    });
-  const getIndexFromLedger =
-    deps.getIndexFromLedger ?? (() => env.INDEX_FROM_LEDGER);
-
-/**
  * Races `promise` against a timeout of `timeoutMs` milliseconds, always
  * clearing the `setTimeout` handle in `finally` so successful polls never
  * leak pending timers (#1058).
@@ -2234,7 +2253,41 @@ export function preparePolledEvent(
   };
 }
 
-async function pollEvents() {
+/**
+ * Executes a single poll cycle under a Redis distributed leader lock (#1057).
+ *
+ * Guarantees:
+ *   1. Only one replica polls at a time (Redis SET NX PX + atomic Lua release).
+ *   2. Never falls back to startLedger: 0 when latestLedgerCursor is null/undefined;
+ *      uses configured INDEX_FROM_LEDGER or the latest ledger sequence from RPC.
+ *   3. Only advances latestLedgerCursor after flushIndexedEvents commits.
+ *
+ * @internal exported for testing
+ */
+export async function runPollCycle(
+  deps: PollCycleDependencies = {},
+): Promise<number> {
+  const redisClient = deps.redis ?? sharedRedis;
+  const rpcServer = deps.rpcServer ?? server;
+  const flushEvents = deps.flushEvents ?? flushIndexedEvents;
+  const dispatchWebhooks =
+    deps.dispatchWebhooks ?? dispatchPendingWebhookDeliveries;
+  const getCursor = deps.getCursor ?? (() => latestLedgerCursor);
+  const setCursor =
+    deps.setCursor ??
+    ((next: number | undefined) => {
+      latestLedgerCursor = next;
+    });
+  const getLatestSequence =
+    deps.getLatestSequence ?? (() => latestLedgerSequence);
+  const setLatestSequence =
+    deps.setLatestSequence ??
+    ((seq: number | undefined) => {
+      latestLedgerSequence = seq;
+    });
+  const getIndexFromLedger =
+    deps.getIndexFromLedger ?? (() => env.INDEX_FROM_LEDGER);
+
   const pollStart = Date.now();
   let aborted = false;
 
@@ -2304,12 +2357,12 @@ async function pollEvents() {
 
     const perLedgerTimeoutMs = env.POLL_TIMEOUT_MS;
 
-    // Wrap server.getEvents() with per-ledger timeout (#565, #1058)
+    // Wrap rpcServer.getEvents() with per-ledger timeout (#565, #1058)
     let response: Awaited<ReturnType<typeof server.getEvents>>;
     try {
       response = await raceWithTimeout(
-        server.getEvents({
-          startLedger: latestLedgerCursor ?? 0,
+        rpcServer.getEvents({
+          startLedger,
           filters: CONTRACT_IDS.map((contractId) => ({
             type: "contract" as const,
             contractIds: [contractId],
