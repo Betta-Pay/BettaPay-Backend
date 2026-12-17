@@ -69,7 +69,7 @@ export async function reapStuckSettlements(
   for (;;) {
     const stuck = await prisma.settlement.findMany({
       where: { status: 'processing', initiatedAt: { lt: stuckBefore } },
-      select: { id: true },
+      select: { id: true, merchantId: true, grossAmount: true, asset: true },
       orderBy: { id: 'asc' },
       take: REAP_BATCH,
     });

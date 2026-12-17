@@ -41,7 +41,9 @@ import {
   ErrorCodes,
   createLoggerOptions,
   registerTracing,
-  buildFxEngineHealthResponse,
+  buildHealthResponse,
+  checkRedisPing,
+  HEALTH_CHECK_TIMEOUT_MS,
   readServiceVersion,
   createRedisClient,
   waitForRedis,
@@ -373,6 +375,42 @@ let lastRefresh: {
 let lastSuccessfulFetch: number | null = null;
 let lastOverrideAt: number | null = null;
 let fallbackStartTime: number | null = null;
+const FX_FALLBACK_STATE_KEY = "fx:fallback_state";
+
+async function persistFallbackState(): Promise<void> {
+  try {
+    await redis.set(
+      FX_FALLBACK_STATE_KEY,
+      JSON.stringify({ lastSuccessfulFetch, fallbackStartTime }),
+      "EX",
+      86400,
+    );
+  } catch {
+    // Non-fatal: in-memory fallback state remains available
+  }
+}
+
+async function readSharedFallbackState(): Promise<{
+  lastSuccessfulFetch: number | null;
+  fallbackStartTime: number | null;
+}> {
+  try {
+    const raw = await redis.get(FX_FALLBACK_STATE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        lastSuccessfulFetch?: number | null;
+        fallbackStartTime?: number | null;
+      };
+      return {
+        lastSuccessfulFetch: parsed.lastSuccessfulFetch ?? lastSuccessfulFetch,
+        fallbackStartTime: parsed.fallbackStartTime ?? fallbackStartTime,
+      };
+    }
+  } catch {
+    // Redis unavailable — use local state
+  }
+  return { lastSuccessfulFetch, fallbackStartTime };
+}
 
 const fxFallbackEventsTotal = new promClient.Counter({
   name: "fx_fallback_events_total",
@@ -573,6 +611,7 @@ async function fetchBaseRates(): Promise<Record<string, number> | null> {
     lastSuccessfulFetch = Date.now();
     fallbackStartTime = null;
     fallbackTracker.recordLive();
+    void persistFallbackState();
     return fetched;
   } catch (err) {
     const e = err as Error;
@@ -732,6 +771,7 @@ async function refreshTick(): Promise<void> {
           if (fallbackStartTime === null) {
             fallbackStartTime = Date.now();
             fastify.log.warn("Entering fallback FX rate mode");
+            void persistFallbackState();
           }
           fallbackTracker.recordFallback();
         }
@@ -780,6 +820,7 @@ async function refreshTick(): Promise<void> {
       if (fallbackStartTime === null) {
         fallbackStartTime = Date.now();
         fastify.log.warn("Entering fallback FX rate mode");
+        void persistFallbackState();
       }
       fallbackTracker.recordFallback();
     }
@@ -1200,13 +1241,31 @@ auditRouteAuthPolicy(fastify);
 // 200/min bucket. Exempt so a traffic spike on another route cannot 429 the
 // liveness probe and get the service killed.
 fastify.get("/api/health", { config: { rateLimit: false } }, async (_request, reply) => {
-  const health = await buildFxEngineHealthResponse({
-    pingRedis: () => redis.ping(),
-    redisHealthState,
-    ratesApiUrl: env.RATES_API_URL,
-    startTime,
+  const [redisDep, sharedFallback] = await Promise.all([
+    checkRedisPing(() => redis.ping(), HEALTH_CHECK_TIMEOUT_MS, redisHealthState),
+    readSharedFallbackState(),
+  ]);
+
+  // Build health response from cached rate freshness + Redis state without
+  // pinging external RATES_API_URL (CoinGecko) on every health probe (#1218).
+  const health = buildHealthResponse({
     service: "fx-engine",
     version: SERVICE_VERSION,
+    startTime,
+    dependencies: [redisDep],
+    upstream: [
+      {
+        name: "rates-api",
+        status: "connected",
+        details: {
+          lastSuccessfulFetch: sharedFallback.lastSuccessfulFetch
+            ? new Date(sharedFallback.lastSuccessfulFetch).toISOString()
+            : null,
+          fallbackActive: sharedFallback.fallbackStartTime !== null,
+        },
+      },
+    ],
+    criticalDependencyNames: ["redis"],
   });
 
   // Per-pair rate feed freshness (TTL-based status)
@@ -1270,8 +1329,8 @@ fastify.get("/api/health", { config: { rateLimit: false } }, async (_request, re
   const ONE_HOUR_MS = 60 * 60 * 1000;
   let fallbackExceeded = false;
   if (
-    fallbackStartTime !== null &&
-    Date.now() - fallbackStartTime > ONE_HOUR_MS
+    sharedFallback.fallbackStartTime !== null &&
+    Date.now() - sharedFallback.fallbackStartTime > ONE_HOUR_MS
   ) {
     fallbackExceeded = true;
     if (health.status !== "unhealthy") {

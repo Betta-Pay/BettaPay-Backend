@@ -33,8 +33,14 @@ import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import * as promClient from 'prom-client';
 import * as crypto from 'crypto';
-import { Queue, Worker, type BulkJobOptions, type Job } from 'bullmq';
+import { Queue, Worker, UnrecoverableError, type BulkJobOptions, type Job } from 'bullmq';
 import { PrismaClient } from '@prisma/client';
+import { StrKey } from '@stellar/stellar-sdk';
+import {
+  executeSorobanSettlement,
+  SorobanSettlementError,
+  type ExecuteSorobanSettlementParams,
+} from '@bettapay/stellar-utils';
 import pg from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import BigNumber from 'bignumber.js';
@@ -444,6 +450,12 @@ function withJobTimeout<T>(
   });
 }
 
+export const sorobanExecutor: {
+  execute: (params: ExecuteSorobanSettlementParams) => Promise<{ txHash: string }>;
+} = {
+  execute: executeSorobanSettlement,
+};
+
 export const baseSettlementProcessor = async (job: Job): Promise<void> => {
   const settlementId = job.data.id;
   const merchantId = job.data.merchantId;
@@ -534,7 +546,7 @@ export const baseSettlementProcessor = async (job: Job): Promise<void> => {
       completedAt: new Date(),
     });
 
-    log.info({ settlementId }, 'Settlement completed in database');
+    log.info({ settlementId, txHash }, 'Settlement completed in database');
 
     if (updatedSettlement.webhookUrl) {
       const eventId = `settlement:${updatedSettlement.id}:completed`;
@@ -601,6 +613,10 @@ export const baseSettlementProcessor = async (job: Job): Promise<void> => {
       }).catch((err: unknown) => {
         log.error({ err, settlementId }, 'Failed to enqueue failure webhook');
       });
+    }
+
+    if (error instanceof SorobanSettlementError && !error.retryable) {
+      throw new UnrecoverableError(error.message);
     }
 
     throw error;
@@ -743,7 +759,10 @@ fastify.get('/api/health', { config: { rateLimit: false } }, async (_request, re
   return reply.code(statusCode).send(health);
 });
 
-fastify.get('/api/settlements', async (request, reply): Promise<PaginatedResponse<SettlementRecord>> => {
+fastify.get(
+  '/api/settlements',
+  { preValidation: [fastify.serviceAuth] },
+  async (request, reply): Promise<PaginatedResponse<SettlementRecord>> => {
   const { page, limit, status, from, to, includeDeleted } = SettlementListQuery.parse(request.query ?? {});
   const where: any = {};
   if (status) where.status = status;

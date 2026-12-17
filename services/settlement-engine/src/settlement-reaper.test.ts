@@ -5,12 +5,15 @@ test('reapStuckSettlements drains processing rows in batches of 200', async (t) 
   const stuckBefore = new Date('2026-09-26T19:00:00.000Z');
   const settlements = Array.from({ length: 500 }, (_, index) => ({
     id: `settlement-${String(index).padStart(4, '0')}`,
+    merchantId: `merchant-${index % 5}`,
+    grossAmount: '100.00',
+    asset: 'USDC',
     initiatedAt: new Date('2026-09-26T18:00:00.000Z'),
     status: 'processing',
   }));
   const findManyArgs: Array<{ where: any; select: any; orderBy: any; take: number }> = [];
   const updates: string[] = [];
-  const jobs: Array<{ name: string; data: { id: string } }> = [];
+  const jobs: Array<{ name: string; data: { id: string; merchantId: string; grossAmount: string; asset: string } }> = [];
 
   const prisma = {
     settlement: {
@@ -32,7 +35,7 @@ test('reapStuckSettlements drains processing rows in batches of 200', async (t) 
     },
   };
   const queue = {
-    add: async (name: string, data: { id: string }) => {
+    add: async (name: string, data: { id: string; merchantId: string; grossAmount: string; asset: string }) => {
       jobs.push({ name, data });
     },
   };
@@ -45,7 +48,15 @@ test('reapStuckSettlements drains processing rows in batches of 200', async (t) 
   t.equal(findManyArgs[0].where.initiatedAt.lt, stuckBefore, 'should preserve the supplied cutoff');
   t.equal(updates.length, 500, 'should mark every fetched row failed');
   t.equal(jobs.length, 500, 'should enqueue one job per reaped settlement');
-  t.deepEqual(jobs[0], { name: 'process-settlement', data: { id: 'settlement-0000' } });
+  t.deepEqual(jobs[0], {
+    name: 'process-settlement',
+    data: {
+      id: 'settlement-0000',
+      merchantId: 'merchant-0',
+      grossAmount: '100.00',
+      asset: 'USDC',
+    },
+  });
   t.end();
 });
 
