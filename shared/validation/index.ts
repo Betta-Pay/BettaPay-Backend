@@ -356,8 +356,15 @@ export const EnvSchema = z
       .string()
       .url()
       .default(
-        "https://api.coingecko.com/api/v3/simple/price?ids=usd-coin,tether-eurt&vs_currencies=ngn",
+        "https://api.coingecko.com/api/v3/simple/price?ids=usd-coin,tether-eurt,stellar&vs_currencies=ngn",
       ),
+    BACKUP_RATES_API_URL: z
+      .string()
+      .url()
+      .optional(),
+    BACKUP_RATES_API_KEY: z
+      .string()
+      .optional(),
     RATES_REFRESH_INTERVAL_MS: z
       .string()
       .transform((s) => parseInt(s, 10))

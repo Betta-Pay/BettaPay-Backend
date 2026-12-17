@@ -218,9 +218,20 @@ const redis = createRedisClient(env.REDIS_URL, fastify.log, {
   healthState: redisHealthState,
 });
 
-// Placeholder for settlement reaper stop function (defined later). Returns a
-// promise that settles once any in-flight reaper tick has finished.
-let stopReaper: () => void | Promise<void> = () => {};
+// Placeholder for settlement reaper stop function (defined during start())
+let stopReaper: (() => Promise<void>) | null = null;
+
+fastify.addHook('onClose', async () => {
+  // Stop settlement reaper before closing
+  if (stopReaper) {
+    try {
+      await stopReaper();
+    } catch (err) {
+      fastify.log.error({ err }, 'Error stopping settlement reaper');
+    }
+  }
+  await redis.quit().catch(() => {});
+});
 
 fastify.register(cors, {
   origin: env.ALLOWED_ORIGINS
@@ -631,9 +642,6 @@ async function getSettlementRetryCount(settlementId: string): Promise<number> {
 }
 
 const getActiveSettlementJob = trackActiveJob(worker);
-
-// Start settlement reaper (#496) to recover stuck processing settlements
-stopReaper = startSettlementReaper(prisma, settlementQueue, fastify.log);
 
 worker.on('failed', async (job, err) => {
   if (job) {
@@ -2044,47 +2052,6 @@ const batchWorker = new Worker(
   { connection: redis, concurrency: 1 }
 );
 
-// Fastify `onClose` (runs on fastify.close()): await in-flight reaper ticks,
-// then close BullMQ workers/queues and Redis so nothing is left open or
-// touching the DB after shutdown. Idempotent and shared with gracefulShutdown.
-let stopSettlementReaper: (() => Promise<void>) | undefined;
-
-const closeBackgroundResources = createShutdownCleanup({
-  stopReapers: [() => stopReaper(), () => stopSettlementReaper?.()],
-  closeWorkers: [
-    () => closeWorkerWithTimeout(worker, 'settlements', fastify.log, getActiveSettlementJob),
-    () => closeWorkerWithTimeout(batchWorker, 'batching', fastify.log, () => []),
-    () => closeWorkerWithTimeout(domainWorker, DOMAIN_EVENTS_QUEUE, fastify.log, () => []),
-    () => closeWorkerWithTimeout(webhookWorker, 'settlement-webhooks', fastify.log, getActiveWebhookJob),
-  ],
-  closeQueues: [
-    () => settlementQueue.close(),
-    () => settlementDLQ.close(),
-    () => batchQueue.close(),
-    () => webhookQueue.close(),
-  ],
-  redis,
-  log: {
-    info: (obj, msg) => fastify.log.info(obj, msg),
-    error: (obj, msg) => fastify.log.error(obj, msg),
-  },
-});
-
-fastify.addHook('onClose', async () => {
-  await closeBackgroundResources();
-});
-
-// Schedule the batching job to run every BATCH_INTERVAL_SECONDS
-await batchQueue.add(
-  'batch-pending-settlements',
-  { traceId: crypto.randomUUID() },
-  {
-    repeat: {
-      every: env.BATCH_INTERVAL_SECONDS * 1000,
-    },
-  }
-);
-
 batchWorker.on('completed', (job) => {
   fastify.log.info({ jobId: job.id }, 'Batching job completed');
 });
@@ -2107,7 +2074,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     fastify.log.warn({ signal }, 'Shutdown already in progress, ignoring duplicate signal');
     return;
   }
-  
+
   isShuttingDown = true;
   fastify.log.info({ signal }, 'Received shutdown signal, starting graceful shutdown');
 
@@ -2118,9 +2085,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   }, 30000);
 
   try {
-    // 1. Close Fastify server (stops accepting new connections). Its onClose
-    //    hook awaits the reaper(s), then closes the BullMQ workers/queues and
-    //    Redis, in that order (see closeBackgroundResources).
+    if (stopReaper) {
+      await stopReaper();
+    }
+
+    // 1. Close Fastify server (stops accepting new connections)
     fastify.log.info('Closing Fastify server...');
     await fastify.close();
     fastify.log.info('Fastify server closed');
@@ -2194,7 +2163,21 @@ const start = async () => {
     startRedisMemoryMonitor(redis, fastify.log);
 
     await fastify.listen({ port: PORT, host: '0.0.0.0' });
-    stopSettlementReaper = startSettlementReaper(prisma, settlementQueue, fastify.log);
+
+    // Start settlement reaper (#496) to recover stuck processing settlements
+    stopReaper = startSettlementReaper(prisma, settlementQueue, fastify.log);
+
+    // Schedule the batching job to run every BATCH_INTERVAL_SECONDS (#320)
+    await batchQueue.add(
+      'batch-pending-settlements',
+      { traceId: crypto.randomUUID() },
+      {
+        repeat: {
+          every: env.BATCH_INTERVAL_SECONDS * 1000,
+        },
+      }
+    );
+
     fastify.log.info({ port: PORT }, 'Settlement Engine started successfully');
   } catch (err) {
     fastify.log.error(err);
