@@ -24,7 +24,7 @@ test('webhook test succeeds and stores result when mock server returns 200', asy
   };
 
   const id = 'wh_success';
-  prisma.webhookSubscription.findUnique = async () => ({ id, url: 'https://example.com/webhook', signingSecret: null }) as any;
+  prisma.webhookSubscription.findUnique = async () => ({ id, url: 'https://example.com/webhook', signingSecret: null, merchantId: 'mch_a' }) as any;
   let updatedData: any;
   prisma.webhookSubscription.update = async (args: any) => {
     updatedData = args.data;
@@ -34,7 +34,7 @@ test('webhook test succeeds and stores result when mock server returns 200', asy
   try {
     const res = await fastify.inject({
       method: 'POST',
-      url: `/api/webhooks/${id}/test`,
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
       headers: { 'x-service-token': 'test-service-secret-value' },
     });
 
@@ -63,7 +63,7 @@ test('webhook test fails and stores result when mock server returns 500', async 
   global.fetch = async () => new Response('', { status: 500 });
 
   const id = 'wh_fail_500';
-  prisma.webhookSubscription.findUnique = async () => ({ id, url: 'https://example.com/webhook', signingSecret: null }) as any;
+  prisma.webhookSubscription.findUnique = async () => ({ id, url: 'https://example.com/webhook', signingSecret: null, merchantId: 'mch_a' }) as any;
   let updatedData: any;
   prisma.webhookSubscription.update = async (args: any) => {
     updatedData = args.data;
@@ -73,7 +73,7 @@ test('webhook test fails and stores result when mock server returns 500', async 
   try {
     const res = await fastify.inject({
       method: 'POST',
-      url: `/api/webhooks/${id}/test`,
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
       headers: { 'x-service-token': 'test-service-secret-value' },
     });
 
@@ -100,7 +100,7 @@ test('webhook test fails without status code for unreachable URL', async (t) => 
   global.fetch = async () => { throw new Error('connect ECONNREFUSED'); };
 
   const id = 'wh_fail_network';
-  prisma.webhookSubscription.findUnique = async () => ({ id, url: 'https://example.com/webhook', signingSecret: null }) as any;
+  prisma.webhookSubscription.findUnique = async () => ({ id, url: 'https://example.com/webhook', signingSecret: null, merchantId: 'mch_a' }) as any;
   let updatedData: any;
   prisma.webhookSubscription.update = async (args: any) => {
     updatedData = args.data;
@@ -110,7 +110,7 @@ test('webhook test fails without status code for unreachable URL', async (t) => 
   try {
     const res = await fastify.inject({
       method: 'POST',
-      url: `/api/webhooks/${id}/test`,
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
       headers: { 'x-service-token': 'test-service-secret-value' },
     });
 
@@ -196,6 +196,66 @@ test('webhook test succeeds when the caller owns the subscription (#624)', async
   }
 });
 
+test('webhook test returns 403 when the caller omits merchant identity entirely (#1244)', async (t) => {
+  await fastify.ready();
+
+  const id = 'wh_owned_by_mch_a';
+  let updateCalled = false;
+  prisma.webhookSubscription.findUnique = async () => ({
+    id,
+    url: 'https://example.com/webhook',
+    signingSecret: null,
+    merchantId: 'mch_a',
+  }) as any;
+  prisma.webhookSubscription.update = async () => {
+    updateCalled = true;
+    return {} as any;
+  };
+
+  try {
+    const res = await fastify.inject({
+      method: 'POST',
+      url: `/api/webhooks/${id}/test`,
+      headers: { 'x-service-token': 'test-service-secret-value' },
+    });
+
+    t.equal(res.statusCode, 403, 'omitted caller identity is forbidden, not silently allowed');
+    t.equal(updateCalled, false, 'lastTestedAt/lastTestStatus are not mutated');
+  } finally {
+    t.end();
+  }
+});
+
+test('webhook test returns 403 when a caller targets an unowned/global subscription (#1244)', async (t) => {
+  await fastify.ready();
+
+  const id = 'wh_global';
+  let updateCalled = false;
+  prisma.webhookSubscription.findUnique = async () => ({
+    id,
+    url: 'https://example.com/webhook',
+    signingSecret: null,
+    merchantId: null,
+  }) as any;
+  prisma.webhookSubscription.update = async () => {
+    updateCalled = true;
+    return {} as any;
+  };
+
+  try {
+    const res = await fastify.inject({
+      method: 'POST',
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
+      headers: { 'x-service-token': 'test-service-secret-value' },
+    });
+
+    t.equal(res.statusCode, 403, 'no caller can prove ownership of an unowned subscription');
+    t.equal(updateCalled, false, 'lastTestedAt/lastTestStatus are not mutated');
+  } finally {
+    t.end();
+  }
+});
+
 test('webhook test returns 404 for non-existent subscription', async (t) => {
   await fastify.ready();
   prisma.webhookSubscription.findUnique = async () => null;
@@ -220,12 +280,13 @@ test('webhook test rejects unallowlisted URL scheme with 400 (#900)', async (t) 
     id,
     url: 'ftp://example.com/webhook',
     signingSecret: null,
+    merchantId: 'mch_a',
   }) as any;
 
   try {
     const res = await fastify.inject({
       method: 'POST',
-      url: `/api/webhooks/${id}/test`,
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
       headers: { 'x-service-token': 'test-service-secret-value' },
     });
 
@@ -245,12 +306,13 @@ test('webhook test rejects unallowlisted target host with 400 (#900)', async (t)
     id,
     url: 'https://evil-unauthorized-target.com/hook',
     signingSecret: null,
+    merchantId: 'mch_a',
   }) as any;
 
   try {
     const res = await fastify.inject({
       method: 'POST',
-      url: `/api/webhooks/${id}/test`,
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
       headers: { 'x-service-token': 'test-service-secret-value' },
     });
 
@@ -270,12 +332,13 @@ test('webhook test blocks loopback and metadata address ranges (#900)', async (t
     id,
     url: 'http://127.0.0.1:8080/admin',
     signingSecret: null,
+    merchantId: 'mch_a',
   }) as any;
 
   try {
     const res = await fastify.inject({
       method: 'POST',
-      url: `/api/webhooks/${id}/test`,
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
       headers: { 'x-service-token': 'test-service-secret-value' },
     });
 
@@ -298,6 +361,7 @@ test('webhook test decrypts signingSecret and reuses the shared QueueEvents (#10
     // Signing secrets are stored encrypted (#617); the worker must receive
     // the plaintext to produce a verifiable HMAC signature.
     signingSecret: encryptField(plaintextSecret),
+    merchantId: 'mch_a',
   }) as any;
   prisma.webhookSubscription.update = async () => ({}) as any;
 
@@ -316,7 +380,7 @@ test('webhook test decrypts signingSecret and reuses the shared QueueEvents (#10
   try {
     const first = await fastify.inject({
       method: 'POST',
-      url: `/api/webhooks/${id}/test`,
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
       headers: { 'x-service-token': 'test-service-secret-value' },
     });
     t.equal(first.statusCode, 200, 'first test delivery completes');
@@ -328,7 +392,7 @@ test('webhook test decrypts signingSecret and reuses the shared QueueEvents (#10
 
     const second = await fastify.inject({
       method: 'POST',
-      url: `/api/webhooks/${id}/test`,
+      url: `/api/webhooks/${id}/test?merchantId=mch_a`,
       headers: { 'x-service-token': 'test-service-secret-value' },
     });
     t.equal(second.statusCode, 200, 'second test delivery completes');

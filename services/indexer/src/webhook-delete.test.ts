@@ -118,6 +118,39 @@ test('DELETE /api/webhooks/:id rejects merchant-scoped deletion of unowned globa
   t.end();
 });
 
+test('DELETE /api/webhooks/:id rejects deletion when the caller omits merchant identity entirely (#1244)', async (t) => {
+  await fastify.ready();
+  const origFindUnique = prisma.webhookSubscription.findUnique;
+  const origTx = prisma.$transaction;
+
+  let deleted = false;
+  prisma.webhookSubscription.findUnique = (async () => ({
+    id: 'wh_owned_a',
+    url: 'https://example.com/webhook',
+    merchantId: 'mch_a',
+  })) as any;
+  prisma.$transaction = (async () => {
+    deleted = true;
+  }) as any;
+
+  try {
+    const res = await fastify.inject({
+      method: 'DELETE',
+      url: '/api/webhooks/wh_owned_a',
+      headers: AUTH,
+    });
+
+    t.equal(res.statusCode, 403, 'omitted caller identity is forbidden, not silently allowed');
+    const body = JSON.parse(res.body);
+    t.equal(body.error?.code, 'FORBIDDEN', 'returns FORBIDDEN error code');
+    t.equal(deleted, false, 'does not delete the subscription');
+  } finally {
+    prisma.webhookSubscription.findUnique = origFindUnique;
+    prisma.$transaction = origTx;
+  }
+  t.end();
+});
+
 test('DELETE /api/webhooks/:id succeeds with 204 when merchantId matches via query or header (#1061)', async (t) => {
   await fastify.ready();
   const origFindUnique = prisma.webhookSubscription.findUnique;

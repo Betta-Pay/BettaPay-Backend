@@ -1735,7 +1735,19 @@ fastify.delete<{ Params: { id: string }; Querystring: { merchantId?: string } }>
         ),
       );
     }
-    if (callerMerchantId && existing.merchantId !== callerMerchantId) {
+    // #1244: previously only checked ownership when `callerMerchantId` was
+    // present, so an omitted caller identity fell through unchecked.
+    if (!callerMerchantId) {
+      return reply.code(403).send(
+        createErrorResponse(
+          ErrorCodes.FORBIDDEN,
+          "Missing merchant identity for webhook delete request",
+          undefined,
+          request.id,
+        ),
+      );
+    }
+    if (existing.merchantId !== callerMerchantId) {
       return reply.code(403).send(
         createErrorResponse(
           ErrorCodes.FORBIDDEN,
@@ -1782,24 +1794,23 @@ fastify.post<{ Params: { id: string }; Querystring: { merchantId?: string } }>(
       );
     }
 
-    // #624: this route sits behind serviceAuth (any trusted internal caller,
-    // not a merchant-identity check), so it has no auth boundary of its own
-    // for *which* merchant is allowed to test *which* subscription. The
-    // merchant-facing api-gateway route already rejects a cross-merchant
-    // test before ever calling this one, and forwards its own verified
-    // caller as `?merchantId=`. Re-checking it here is defense in depth: a
-    // future internal caller that skips that pre-check (or a stale/replayed
-    // request) cannot silently poison another merchant's subscription
-    // status. A subscription without a merchantId (a global/system
-    // subscription) has no owner to check against here — see the analogous
-    // gap already called out for the gateway route in issue #624.
-    if (
-      existing.merchantId &&
-      callerMerchantId &&
-      existing.merchantId !== callerMerchantId
-    ) {
+    // #624 / #1244: this route sits behind serviceAuth (any trusted internal
+    // caller, not a merchant-identity check), so the ownership check below is
+    // its only defense against a future internal caller that skips the
+    // gateway's own pre-check (or a stale/replayed request). The previous
+    // version only compared merchantId when *both* `existing.merchantId` and
+    // `callerMerchantId` were present, so a request with no caller identity,
+    // or targeting an unowned/global subscription, fell through unchecked.
+    // Issue #1244 closes both gaps: the caller's identity is required, and
+    // an unowned subscription has no caller that can prove ownership of it.
+    if (!callerMerchantId) {
       return reply.code(403).send(
-        createErrorResponse(ErrorCodes.FORBIDDEN, "Cannot test webhook subscription owned by another merchant"),
+        createErrorResponse(ErrorCodes.FORBIDDEN, "Missing merchant identity for webhook test request", undefined, request.id),
+      );
+    }
+    if (existing.merchantId !== callerMerchantId) {
+      return reply.code(403).send(
+        createErrorResponse(ErrorCodes.FORBIDDEN, "Cannot test webhook subscription owned by another merchant", undefined, request.id),
       );
     }
 
@@ -1826,16 +1837,34 @@ fastify.post<{ Params: { id: string }; Querystring: { merchantId?: string } }>(
       test: true,
     };
 
+    // #1243: `existing.signingSecret` is the stored `$enc$v1$...` ciphertext,
+    // not the plaintext HMAC secret — passing it straight through produced
+    // test signatures that could never match a real delivery's. Headers are
+    // decrypted too, in case any individual value has been encrypted the
+    // same way; `decryptField` passes a plain (non-`$enc$v1$`) value through
+    // unchanged, so this is a no-op for headers that never were encrypted.
+    const decryptedSigningSecret = existing.signingSecret
+      ? decryptField(existing.signingSecret)
+      : undefined;
+    const existingHeaders = existing.headers as Record<string, string> | null;
+    const decryptedHeaders = existingHeaders
+      ? Object.fromEntries(
+          Object.entries(existingHeaders).map(([key, value]) => [
+            key,
+            decryptField(value),
+          ]),
+        )
+      : undefined;
+
     const job = await webhookQueue.add(
       "deliver",
       {
         url: existing.url,
         event: payload,
         version: "1.0",
-        signingSecret: existing.signingSecret ?? undefined,
+        signingSecret: decryptedSigningSecret,
         subscriptionId: existing.id,
-        headers:
-          (existing.headers as Record<string, string> | null) ?? undefined,
+        headers: decryptedHeaders,
         traceId: (request as any).traceId ?? request.headers["x-trace-id"] ?? undefined,
         eventId: `webhook_test_${id}_${Date.now()}`,
       },
