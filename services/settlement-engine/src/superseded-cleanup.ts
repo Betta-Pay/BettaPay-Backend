@@ -12,6 +12,8 @@ import type { PrismaClient } from '@prisma/client';
 
 export const SUPERSEDED_RETENTION_DAYS = 7;
 export const SUPERSEDED_BATCH_SIZE = 100;
+/** Default interval for periodic superseded-chain archival (1 hour). */
+export const SUPERSEDED_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 
 export interface CleanupLogger {
   info: (obj: Record<string, unknown>, msg?: string) => void;
@@ -112,4 +114,42 @@ export async function countRetryChainDepth(
   }
 
   return depth;
+}
+
+/**
+ * Starts a periodic background interval that invokes `archiveSupersededChains`
+ * and returns a stop function to clear the timer and await any in-flight run (#1226).
+ */
+export function startSupersededCleanupScheduler(
+  prisma: PrismaClient,
+  log?: CleanupLogger | null,
+  intervalMs = SUPERSEDED_CLEANUP_INTERVAL_MS,
+): () => Promise<void> {
+  let inFlight: Promise<void> | null = null;
+  let stopped = false;
+
+  const tick = (): void => {
+    if (stopped || inFlight) return;
+    inFlight = archiveSupersededChains(prisma, log)
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        log?.error?.({ error }, 'Superseded settlement cleanup cycle failed');
+      })
+      .finally(() => {
+        inFlight = null;
+      });
+  };
+
+  const timer = setInterval(tick, intervalMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (inFlight) {
+      await inFlight;
+    }
+  };
 }

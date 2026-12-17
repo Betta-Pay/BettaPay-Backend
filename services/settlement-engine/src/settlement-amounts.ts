@@ -21,7 +21,7 @@
 
 import BigNumber from "bignumber.js";
 import type { Amount } from "@bettapay/shared-types";
-import { feeSnapshotSchema } from "@bettapay/validation";
+import { feeSnapshotSchema, FeeRule } from "@bettapay/validation";
 import type { FeeScheduleItem } from "@bettapay/validation";
 import {
   ASSET_PRECISION_MAPPINGS,
@@ -373,5 +373,249 @@ export function computeReconciliationDiff(
   }
 
   return { matchedIds, mismatched };
+}
+
+/**
+ * Returns the start of the current UTC day (00:00:00.000Z) so daily settlement
+ * volume limits are evaluated consistently regardless of host timezone (#1229).
+ */
+export function getUtcDayStart(now: Date = new Date()): Date {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0));
+}
+
+export interface MerchantEligibilityInput {
+  id?: unknown;
+  deletedAt?: unknown;
+  kycStatus?: unknown;
+  settings?: unknown;
+  [key: string]: unknown;
+}
+
+export interface MerchantValidationFailure {
+  ok: false;
+  statusCode: number;
+  code: string;
+  message: string;
+}
+
+export interface MerchantValidationSuccess {
+  ok: true;
+  baseFeeBps: number;
+  settings: {
+    feeBps: number;
+    maxFeeBps?: number;
+    maxFeeThreshold?: string;
+    webhookUrl?: string | null;
+    minSettlementAmount?: string;
+    maxSettlementAmount?: string;
+    dailySettlementLimit?: string;
+    feeSchedules?: FeeScheduleItem[];
+    [key: string]: unknown;
+  };
+}
+
+/**
+ * Shared merchant eligibility & fee configuration check for both single and bulk
+ * settlement creation endpoints (#1229).
+ */
+export function validateMerchantForSettlement(
+  merchant: MerchantEligibilityInput | null | undefined,
+): MerchantValidationFailure | MerchantValidationSuccess {
+  if (!merchant) {
+    return { ok: false, statusCode: 404, code: 'NOT_FOUND', message: 'Merchant not found' };
+  }
+  if (merchant.deletedAt) {
+    return { ok: false, statusCode: 422, code: 'VALIDATION_ERROR', message: 'Merchant is deleted' };
+  }
+  if (merchant.kycStatus === 'rejected') {
+    return { ok: false, statusCode: 403, code: 'MERCHANT_SUSPENDED', message: 'Merchant is suspended' };
+  }
+
+  const parsedFeeRule = FeeRule.passthrough().safeParse(merchant.settings);
+  if (!parsedFeeRule.success) {
+    return {
+      ok: false,
+      statusCode: 422,
+      code: 'VALIDATION_ERROR',
+      message: 'Merchant has no fee configuration',
+    };
+  }
+
+  const rawSettings = parsedFeeRule.data as Record<string, unknown>;
+  return {
+    ok: true,
+    baseFeeBps: parsedFeeRule.data.feeBps,
+    settings: {
+      ...rawSettings,
+      feeBps: parsedFeeRule.data.feeBps,
+      maxFeeBps: rawSettings.maxFeeBps as number | undefined,
+      maxFeeThreshold: rawSettings.maxFeeThreshold as string | undefined,
+      webhookUrl: (rawSettings.webhookUrl as string | null | undefined) ?? null,
+      minSettlementAmount: rawSettings.minSettlementAmount as string | undefined,
+      maxSettlementAmount: rawSettings.maxSettlementAmount as string | undefined,
+      dailySettlementLimit: rawSettings.dailySettlementLimit as string | undefined,
+      feeSchedules: Array.isArray(rawSettings.feeSchedules)
+        ? (rawSettings.feeSchedules as FeeScheduleItem[])
+        : undefined,
+    },
+  };
+}
+
+export interface ValidateSettlementItemInput {
+  amount: string;
+  asset: string;
+  supportedAssets?: readonly string[] | Set<string>;
+  settings: MerchantValidationSuccess['settings'];
+  currentDailyTotal: number;
+  runningBatchTotal?: number;
+  envDailyLimit: number;
+  monthlyVolume: number;
+  discountTiers: DiscountTier[];
+}
+
+export type ValidateSettlementItemResult =
+  | {
+      ok: false;
+      statusCode: number;
+      code: string;
+      reason: string;
+      details?: Record<string, unknown>;
+    }
+  | {
+      ok: true;
+      feeBps: number;
+      amounts: SettlementAmounts;
+      numericAmount: number;
+    };
+
+/**
+ * Shared item-level validation enforcing SupportedAsset, positive finite amount,
+ * min/max limits, effective daily limit (merchant + global env), feeSchedules,
+ * and BigNumber fee computation across single and bulk endpoints (#1229).
+ */
+export function validateAndComputeSettlementItem(
+  input: ValidateSettlementItemInput,
+): ValidateSettlementItemResult {
+  const {
+    amount,
+    asset,
+    supportedAssets,
+    settings,
+    currentDailyTotal,
+    runningBatchTotal = 0,
+    envDailyLimit,
+    monthlyVolume,
+    discountTiers,
+  } = input;
+
+  if (!amount || !asset) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'VALIDATION_ERROR',
+      reason: 'amount and asset are required',
+    };
+  }
+
+  const normalizedAsset = asset.trim().toUpperCase();
+  const isSupported = supportedAssets
+    ? (Array.isArray(supportedAssets)
+        ? supportedAssets.some((a) => a.toUpperCase() === normalizedAsset)
+        : (supportedAssets as Set<string>).has(normalizedAsset))
+    : Boolean(ASSET_PRECISION_MAPPINGS[normalizedAsset]);
+
+  if (!isSupported) {
+    return {
+      ok: false,
+      statusCode: 422,
+      code: 'VALIDATION_ERROR',
+      reason: `Unsupported settlement asset: ${asset}`,
+    };
+  }
+
+  const grossBN = new BigNumber(amount);
+  if (!grossBN.isFinite() || grossBN.isLessThanOrEqualTo(0)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'VALIDATION_ERROR',
+      reason: 'amount must be > 0',
+    };
+  }
+
+  if (settings.minSettlementAmount) {
+    const minBN = new BigNumber(settings.minSettlementAmount);
+    if (minBN.isFinite() && grossBN.isLessThan(minBN)) {
+      return {
+        ok: false,
+        statusCode: 422,
+        code: 'VALIDATION_ERROR',
+        reason: `Settlement amount ${amount} is below minimum ${settings.minSettlementAmount}`,
+      };
+    }
+  }
+
+  if (settings.maxSettlementAmount) {
+    const maxBN = new BigNumber(settings.maxSettlementAmount);
+    if (maxBN.isFinite() && grossBN.isGreaterThan(maxBN)) {
+      return {
+        ok: false,
+        statusCode: 422,
+        code: 'VALIDATION_ERROR',
+        reason: `Settlement amount ${amount} exceeds maximum ${settings.maxSettlementAmount}`,
+      };
+    }
+  }
+
+  const numericAmount = grossBN.toNumber();
+  const merchantDailyLimit = settings.dailySettlementLimit
+    ? Number(settings.dailySettlementLimit)
+    : undefined;
+  const effectiveDailyLimit =
+    merchantDailyLimit !== undefined && Number.isFinite(merchantDailyLimit) && merchantDailyLimit > 0
+      ? Math.min(merchantDailyLimit, envDailyLimit)
+      : envDailyLimit;
+
+  if (currentDailyTotal + runningBatchTotal + numericAmount > effectiveDailyLimit) {
+    return {
+      ok: false,
+      statusCode: 429,
+      code: 'RATE_LIMITED',
+      reason: 'Daily settlement volume limit exceeded',
+      details: {
+        current: currentDailyTotal + runningBatchTotal,
+        requested: numericAmount,
+        limit: effectiveDailyLimit,
+      },
+    };
+  }
+
+  const effectiveFeeBps = resolveFeeBpsForAsset(asset, settings.feeSchedules, settings.feeBps);
+
+  try {
+    const amounts = computeSettlementAmounts(
+      amount as Amount,
+      effectiveFeeBps,
+      monthlyVolume,
+      discountTiers,
+      asset,
+    );
+    return {
+      ok: true,
+      feeBps: effectiveFeeBps,
+      amounts,
+      numericAmount,
+    };
+  } catch (error) {
+    if (error instanceof SettlementAmountError) {
+      return {
+        ok: false,
+        statusCode: 422,
+        code: 'VALIDATION_ERROR',
+        reason: error.message,
+      };
+    }
+    throw error;
+  }
 }
 
