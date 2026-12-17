@@ -223,3 +223,51 @@ test('prisma-adapter (#923): statement timeout is cleared after successful query
   }
   t.end();
 });
+
+test('#1232: withQueryTimeout wraps SET LOCAL statement_timeout inside $transaction', async (t) => {
+  const calls: string[] = [];
+  const mockTx = {
+    $executeRawUnsafe: async (sql: string) => {
+      calls.push(`tx.exec:${sql}`);
+      return 0;
+    },
+    settlement: {
+      create: async (args: any) => {
+        calls.push('tx.settlement.create');
+        return { ...args.data, version: 1 };
+      },
+    },
+  };
+
+  const mockPrisma = {
+    $transaction: async (cb: (tx: any) => Promise<any>) => {
+      calls.push('BEGIN');
+      const res = await cb(mockTx);
+      calls.push('COMMIT');
+      return res;
+    },
+    $executeRawUnsafe: async () => {
+      t.fail('SET LOCAL must not be called outside $transaction');
+      return 0;
+    },
+  };
+
+  const created = await createSettlementWithUniqueGuard(mockPrisma as any, {
+    id: 'stl-tx-scope',
+    merchantId: 'mer-1',
+    totalAmount: '10',
+    grossAmount: '10',
+    feeAmount: '0.1',
+    netAmount: '9.9',
+    feeBps: 100,
+    asset: 'USDC',
+    status: 'pending',
+  });
+
+  t.equal(created.id, 'stl-tx-scope');
+  t.equal(calls[0], 'BEGIN', 'opens explicit transaction before SET LOCAL');
+  t.ok(calls[1].startsWith('tx.exec:SET LOCAL statement_timeout'), 'sets LOCAL timeout inside transaction');
+  t.equal(calls[2], 'tx.settlement.create', 'executes query on transaction client');
+  t.equal(calls[3], 'COMMIT', 'commits transaction so LOCAL timeout never leaks to pool');
+  t.end();
+});

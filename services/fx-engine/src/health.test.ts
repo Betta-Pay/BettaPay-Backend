@@ -118,6 +118,25 @@ test('rateFeeds: no rates — all down', (t) => {
   t.end();
 });
 
+test('#1218: fx-engine /api/health does not invoke buildFxEngineHealthResponse or ping RATES_API_URL', async (t) => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const indexSrc = fs.readFileSync(path.join(__dirname, 'index.ts'), 'utf8');
+
+  t.equal(
+    indexSrc.includes('buildFxEngineHealthResponse'),
+    false,
+    'fx-engine index.ts must not call buildFxEngineHealthResponse (which pings RATES_API_URL)',
+  );
+  t.ok(
+    indexSrc.includes('fx:fallback_state'),
+    'fx-engine shares fallback state in Redis',
+  );
+  t.end();
+});
+
 test('rateFeeds: boundary at exactly TTL is stale', (t) => {
   const rates = { USDC: 1500 };
   const cachedAt = now - TTL;
@@ -153,5 +172,24 @@ test('rateFeeds: mixed statuses — aggregate reflects worst and partial degrada
   t.equal(feeds['EURT'].status, 'stale');
   t.equal(feeds['NGN'].status, 'down');
   t.equal(computeFeedStatus(feeds), 'down');
+  t.end();
+});
+
+test('#1218: fx-engine /api/health does not invoke buildFxEngineHealthResponse or ping RATES_API_URL', async (t) => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const indexSrc = fs.readFileSync(path.join(__dirname, 'index.ts'), 'utf8');
+
+  t.equal(
+    indexSrc.includes('buildFxEngineHealthResponse'),
+    false,
+    'fx-engine index.ts must not call buildFxEngineHealthResponse (which pings RATES_API_URL)',
+  );
+  t.ok(
+    indexSrc.includes('fx:fallback_state'),
+    'fx-engine shares fallback state in Redis',
+  );
   t.end();
 });

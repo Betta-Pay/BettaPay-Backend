@@ -30,6 +30,7 @@ interface Logger {
   info(obj: Record<string, unknown>, msg: string): void;
   warn?: (obj: Record<string, unknown>, msg: string) => void;
   debug(obj: Record<string, unknown>, msg: string): void;
+  error(obj: Record<string, unknown>, msg: string): void;
 }
 
 /**
@@ -62,22 +63,21 @@ export function createDomainEventProcessor(
       return;
     }
 
-    const normalizedAmount = String(amount);
-    await paymentDelegate.upsert({
-      where: { id },
-      update: {
-        merchantId,
-        amount: normalizedAmount,
-        asset,
-      },
-      create: {
-        id,
-        merchantId,
-        amount: normalizedAmount,
-        asset,
-        status: 'initiated',
-      },
-    });
+    const mirrored = await mirror
+      .upsert({
+        where: { id },
+        update: fields,
+        create: { id, ...fields, status: 'initiated' },
+      })
+      .then(() => true)
+      .catch((err: unknown) => {
+        // table optional in this phase; never crash the worker, but make failures visible
+        jobLog.error(
+          { err, eventId: id, eventType: data.type },
+          'Domain event processing failed',
+        );
+        return false;
+      });
 
     jobLog.info({ id, merchantId, asset }, 'Processed payment.created domain event into canonical Payment table');
   };
