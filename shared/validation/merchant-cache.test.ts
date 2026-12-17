@@ -57,3 +57,42 @@ test('getCachedMerchant: null loader result is not cached and returns null', asy
   assert.equal(loaderCalls, 2, 'null results must not be cached');
   assert.equal(cache.size, 0);
 });
+
+test('getCachedMerchant: shared Redis invalidation immediately forces reload (#1233)', async () => {
+  const redisStore = new Map<string, string>();
+  const mockRedis = {
+    async get(key: string) {
+      return redisStore.get(key) ?? null;
+    },
+    async set(key: string, value: string) {
+      redisStore.set(key, value);
+      return 'OK';
+    },
+    async del(...keys: string[]) {
+      for (const k of keys) redisStore.delete(k);
+      return keys.length;
+    },
+  };
+
+  const cache = new MerchantCache<{ id: string; status: string }>(30_000, mockRedis);
+  let dbStatus = 'active';
+  let loaderCalls = 0;
+
+  const first = await getCachedMerchant('m-shared', cache, async (id) => {
+    loaderCalls += 1;
+    return { id, status: dbStatus };
+  });
+  assert.equal(first?.status, 'active');
+  assert.equal(loaderCalls, 1);
+
+  // Simulate api-gateway suspending merchant and calling redis.del('merchant:m-shared')
+  dbStatus = 'suspended';
+  await mockRedis.del('merchant:m-shared');
+
+  const second = await getCachedMerchant('m-shared', cache, async (id) => {
+    loaderCalls += 1;
+    return { id, status: dbStatus };
+  });
+  assert.equal(second?.status, 'suspended', 'must reload suspended status immediately after Redis invalidation');
+  assert.equal(loaderCalls, 2);
+});
