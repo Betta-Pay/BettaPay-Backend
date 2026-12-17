@@ -14,6 +14,11 @@ export interface PoolStatsProvider {
   idleCount?: number;
   waitingCount?: number;
   activeCount?: number;
+  // #1256: `pg.Pool`'s configured maximum size (`new Pool({ max }).options.max`).
+  // Every caller of `startPrismaPoolMetricsCollector` in this codebase passes
+  // the real `pg.Pool` instance (which already has this), not a plain stats
+  // object, so no call site needs to change for this to be picked up.
+  options?: { max?: number };
 }
 
 export type PoolOrStatsGetter =
@@ -133,9 +138,22 @@ export function updatePrismaPoolMetrics(
     if (metrics.idleGauge) metrics.idleGauge.set(idleCount);
     if (metrics.waitingGauge) metrics.waitingGauge.set(waitingCount);
 
+    // #1256: `totalCount` is how many connections the pool has actually
+    // opened *so far* (it grows lazily toward the configured max as demand
+    // requires), not the pool's capacity. Comparing `activeCount` against it
+    // made a quiet, single-connection pool read as "100% utilised" the
+    // moment that one connection was busy. Utilisation must be measured
+    // against the configured maximum instead; fall back to `totalCount`
+    // only when the max genuinely isn't known (a stats object without
+    // `options.max`), preserving the old behavior for that case.
+    const poolMax =
+      typeof stats.options?.max === 'number' && stats.options.max > 0
+        ? stats.options.max
+        : totalCount;
+
     // #520 — alert when pool utilisation exceeds the healthy range (> 80 %).
-    if (logger && totalCount > 0) {
-      checkPoolAlertThreshold(activeCount, totalCount, logger);
+    if (logger && poolMax > 0) {
+      checkPoolAlertThreshold(activeCount, poolMax, logger);
     }
   } catch (error) {
     if (logger) {
