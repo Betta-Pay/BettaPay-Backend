@@ -46,10 +46,10 @@ test('persistScannedLedger degrades gracefully when the write fails (#1248)', as
   }) as typeof prisma.indexerCursor.upsert;
 
   try {
-    await t.doesNotReject(
-      persistScannedLedger(5000),
-      'a failed persist does not throw -- the poll loop must keep running',
-    );
+    await persistScannedLedger(5000);
+    t.pass('a failed persist does not throw -- the poll loop must keep running');
+  } catch {
+    t.fail('persistScannedLedger must not throw when the write fails');
   } finally {
     prisma.indexerCursor.upsert = originalUpsert;
   }

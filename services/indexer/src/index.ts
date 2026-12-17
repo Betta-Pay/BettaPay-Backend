@@ -24,7 +24,7 @@ import {
   type WebhookJobData,
 } from "@bettapay/webhook-delivery";
 import { closeWorkerWithTimeout, trackActiveJob } from "@bettapay/worker-shutdown";
-import { PrismaClient, WebhookSubscription, type Prisma } from "@prisma/client";
+import { PrismaClient, WebhookSubscription, Prisma } from "@prisma/client";
 import { rpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -199,7 +199,8 @@ const redisHealthState: import("@bettapay/validation").RedisHealthState = {
   reconnects: 0,
 };
 
-const sharedRedis = createRedisClient(env.REDIS_URL, fastify.log, {
+/** @internal exported for testing */
+export const sharedRedis = createRedisClient(env.REDIS_URL, fastify.log, {
   shared: true,
   healthState: redisHealthState,
 });
@@ -2539,8 +2540,24 @@ export function buildCleanupWhere(
  * When `EVENT_RETENTION_DAYS` is 0 (the default), cleanup is disabled and the
  * function returns 0 immediately.
  */
+// #1247: the cleanup scheduler runs independently on every replica, so the
+// actual delete must be mutually exclusive across them, the same way the
+// poll loop already guards itself (`POLL_LEADER_LOCK_KEY`). The dry-run
+// preview path never reaches this lock — it's read-only, so there's
+// nothing to race.
+export const CLEANUP_LEADER_LOCK_KEY = "lock:indexer:cleanup";
+const CLEANUP_LEADER_LOCK_TTL_MS = 10 * 60 * 1000;
+
+// #1247: `webhookQueue.getJobs` previously had no bound, loading every
+// active/waiting/delayed job into memory just to read off each one's
+// event id. This caps that read; a queue deeper than this is already
+// backed up enough that cleanup should defer to the next cycle for the
+// overflow rather than hold memory proportional to the whole queue.
+const MAX_CLEANUP_ACTIVE_JOBS_CHECK = 5000;
+
 export async function cleanupOldEvents(
   dryRun?: boolean,
+  redis: PollLeaderLockClient = sharedRedis,
 ): Promise<number | CleanupDryRunResult> {
   const retentionDays = env.EVENT_RETENTION_DAYS;
   const where = buildCleanupWhere(retentionDays, new Date());
@@ -2563,9 +2580,12 @@ export async function cleanupOldEvents(
         orderBy: { indexedAt: "asc" },
         select: { indexedAt: true },
       }),
-      prisma.$queryRawUnsafe<Array<{ total_bytes: bigint }>>(
-        `SELECT COALESCE(SUM(pg_column_size(t.*)), 0) as total_bytes FROM "IndexedEvent" t WHERE t."indexedAt" < $1`,
-        where.indexedAt.lt,
+      // #1247: `$queryRaw` with a tagged template (not `$queryRawUnsafe`)
+      // — Prisma parameterizes the interpolated value itself, the same
+      // protection `$queryRawUnsafe`'s separate `$1` argument already had,
+      // but through the typed, non-"unsafe"-named API.
+      prisma.$queryRaw<Array<{ total_bytes: bigint }>>(
+        Prisma.sql`SELECT COALESCE(SUM(pg_column_size(t.*)), 0) as total_bytes FROM "IndexedEvent" t WHERE t."indexedAt" < ${where.indexedAt.lt}`,
       ),
     ]);
     const totalSizeBytes = Number(sizeResult[0]?.total_bytes ?? 0);
@@ -2577,18 +2597,59 @@ export async function cleanupOldEvents(
     };
   }
 
-  // Issue 507: Skip cleanup for entries with active webhook jobs
-  const jobs = await webhookQueue.getJobs(["active", "waiting", "delayed"]);
-  const activeEventIds = jobs
-    .map((j) => (j.data as any)?.event?.id)
-    .filter((id) => typeof id === "string");
-
-  if (activeEventIds.length > 0) {
-    (where as any).id = { notIn: activeEventIds };
+  // #1247: only one replica may run the actual delete at a time.
+  const lockToken = crypto.randomUUID();
+  let lockAcquired = false;
+  try {
+    const res = await redis.set(
+      CLEANUP_LEADER_LOCK_KEY,
+      lockToken,
+      "PX",
+      CLEANUP_LEADER_LOCK_TTL_MS,
+      "NX",
+    );
+    lockAcquired = res === "OK";
+  } catch (lockErr) {
+    fastify.log.warn(
+      { err: lockErr },
+      "[Indexer] Failed to acquire cleanup leader lock — skipping this cycle",
+    );
+    return 0;
+  }
+  if (!lockAcquired) {
+    fastify.log.info(
+      "[Indexer] Cleanup already running on another replica — skipping this cycle",
+    );
+    return 0;
   }
 
-  const { count } = await prisma.indexedEvent.deleteMany({ where });
-  return count;
+  try {
+    // Issue 507: Skip cleanup for entries with active webhook jobs
+    const jobs = await webhookQueue.getJobs(
+      ["active", "waiting", "delayed"],
+      0,
+      MAX_CLEANUP_ACTIVE_JOBS_CHECK - 1,
+    );
+    const activeEventIds = jobs
+      .map((j) => (j.data as any)?.event?.id)
+      .filter((id) => typeof id === "string");
+
+    if (activeEventIds.length > 0) {
+      (where as any).id = { notIn: activeEventIds };
+    }
+
+    const { count } = await prisma.indexedEvent.deleteMany({ where });
+    return count;
+  } finally {
+    await redis
+      .eval(RELEASE_POLL_LOCK_SCRIPT, 1, CLEANUP_LEADER_LOCK_KEY, lockToken)
+      .catch((releaseErr) => {
+        fastify.log.warn(
+          { err: releaseErr },
+          "[Indexer] Failed to release cleanup leader lock",
+        );
+      });
+  }
 }
 
 export async function runCleanupJob(data?: {
@@ -2643,6 +2704,11 @@ export function startCleanupScheduler(): void {
       () => void runCleanupJob(),
       24 * 60 * 60 * 1000,
     );
+    // #1247: an un-ref'd timer never keeps the process alive on its own,
+    // so a clean shutdown doesn't have to wait a possible 24h for this
+    // one to fire (or depend on `stopCleanupScheduler` always being
+    // reached) just to let the event loop drain.
+    cleanupInterval.unref?.();
   }
 }
 

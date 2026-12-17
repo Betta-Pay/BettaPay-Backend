@@ -231,11 +231,13 @@ test('cleanupOldEvents — dry-run with mocked data returns correct count and si
 
   const origCount = prisma.indexedEvent.count.bind(prisma.indexedEvent);
   const origFindFirst = prisma.indexedEvent.findFirst.bind(prisma.indexedEvent);
-  const origQueryRaw = prisma.$queryRawUnsafe.bind(prisma);
+  const origQueryRaw = prisma.$queryRaw.bind(prisma);
 
   prisma.indexedEvent.count = (async () => 5) as any;
   prisma.indexedEvent.findFirst = (async () => ({ indexedAt: new Date('2025-01-01T00:00:00Z') })) as any;
-  prisma.$queryRawUnsafe = (async () => [{ total_bytes: 1000n }]) as any;
+  // #1247: the dry-run size query is now `$queryRaw` (tagged template), not
+  // `$queryRawUnsafe` -- mock the method the real code actually calls now.
+  prisma.$queryRaw = (async () => [{ total_bytes: 1000n }]) as any;
 
   try {
     const result = await cleanupOldEvents(true) as any;
@@ -246,7 +248,7 @@ test('cleanupOldEvents — dry-run with mocked data returns correct count and si
   } finally {
     prisma.indexedEvent.count = origCount;
     prisma.indexedEvent.findFirst = origFindFirst;
-    prisma.$queryRawUnsafe = origQueryRaw;
+    prisma.$queryRaw = origQueryRaw;
   }
   t.end();
 });
@@ -256,11 +258,11 @@ test('cleanupOldEvents — no old events dry-run returns wouldDelete=0 with mock
 
   const origCount = prisma.indexedEvent.count.bind(prisma.indexedEvent);
   const origFindFirst = prisma.indexedEvent.findFirst.bind(prisma.indexedEvent);
-  const origQueryRaw = prisma.$queryRawUnsafe.bind(prisma);
+  const origQueryRaw = prisma.$queryRaw.bind(prisma);
 
   prisma.indexedEvent.count = (async () => 0) as any;
   prisma.indexedEvent.findFirst = (async () => null) as any;
-  prisma.$queryRawUnsafe = (async () => [{ total_bytes: 0n }]) as any;
+  prisma.$queryRaw = (async () => [{ total_bytes: 0n }]) as any;
 
   try {
     const result = await cleanupOldEvents(true) as any;
@@ -269,7 +271,7 @@ test('cleanupOldEvents — no old events dry-run returns wouldDelete=0 with mock
   } finally {
     prisma.indexedEvent.count = origCount;
     prisma.indexedEvent.findFirst = origFindFirst;
-    prisma.$queryRawUnsafe = origQueryRaw;
+    prisma.$queryRaw = origQueryRaw;
   }
   t.end();
 });
@@ -292,13 +294,108 @@ test('cleanupOldEvents — skips entries with active webhook jobs', async (t) =>
     return { count: 2 };
   }) as any;
 
+  // #1247: the real delete path now acquires a Redis leader lock; inject a
+  // fake client that always grants it rather than touching real Redis.
+  const fakeLockRedis = {
+    set: async () => 'OK' as const,
+    eval: async () => 1,
+  };
+
   try {
-    const deletedCount = await cleanupOldEvents(false);
+    const deletedCount = await cleanupOldEvents(false, fakeLockRedis);
     t.equal(deletedCount, 2, 'returns count from deleteMany');
     t.ok(capturedWhere, 'captured where clause');
     t.deepEqual(capturedWhere.id, { notIn: ['evt_123', 'evt_456'] }, 'excludes active event IDs');
   } finally {
     webhookQueue.getJobs = origGetJobs;
+    prisma.indexedEvent.deleteMany = origDeleteMany;
+  }
+  t.end();
+});
+
+// ── #1247: cleanup distributed lock ────────────────────────────────────────
+
+test('cleanupOldEvents — skips the delete when another replica holds the cleanup lock', async (t) => {
+  env.EVENT_RETENTION_DAYS = 30;
+
+  const origDeleteMany = prisma.indexedEvent.deleteMany.bind(prisma.indexedEvent);
+  let deleteManyCalled = false;
+  prisma.indexedEvent.deleteMany = (async () => {
+    deleteManyCalled = true;
+    return { count: 0 };
+  }) as any;
+
+  // Simulates another replica already holding the lock: SET NX never grants it.
+  const lockHeldElsewhere = {
+    set: async () => null,
+    eval: async () => 0,
+  };
+
+  try {
+    const deletedCount = await cleanupOldEvents(false, lockHeldElsewhere);
+    t.equal(deletedCount, 0, 'returns 0 rather than racing another replica');
+    t.equal(deleteManyCalled, false, 'deleteMany is never reached without the lock');
+  } finally {
+    prisma.indexedEvent.deleteMany = origDeleteMany;
+  }
+  t.end();
+});
+
+test('cleanupOldEvents — releases the lock even when deleteMany throws', async (t) => {
+  env.EVENT_RETENTION_DAYS = 30;
+
+  const { webhookQueue } = await import('./index.js');
+  const origGetJobs = webhookQueue.getJobs.bind(webhookQueue);
+  const origDeleteMany = prisma.indexedEvent.deleteMany.bind(prisma.indexedEvent);
+  webhookQueue.getJobs = (async () => []) as any;
+  prisma.indexedEvent.deleteMany = (async () => {
+    throw new Error('connection reset');
+  }) as any;
+
+  let evalCalled = false;
+  const trackingRedis = {
+    set: async () => 'OK' as const,
+    eval: async () => {
+      evalCalled = true;
+      return 1;
+    },
+  };
+
+  try {
+    try {
+      await cleanupOldEvents(false, trackingRedis);
+      t.fail('deleteMany failure must propagate');
+    } catch (err: any) {
+      t.equal(err.message, 'connection reset', 'propagates the real deleteMany failure');
+    }
+    t.equal(evalCalled, true, 'the lock release script still runs in the finally block');
+  } finally {
+    webhookQueue.getJobs = origGetJobs;
+    prisma.indexedEvent.deleteMany = origDeleteMany;
+  }
+  t.end();
+});
+
+test('cleanupOldEvents — a lock-acquisition error degrades to skipping this cycle, not a crash', async (t) => {
+  env.EVENT_RETENTION_DAYS = 30;
+
+  const origDeleteMany = prisma.indexedEvent.deleteMany.bind(prisma.indexedEvent);
+  let deleteManyCalled = false;
+  prisma.indexedEvent.deleteMany = (async () => {
+    deleteManyCalled = true;
+    return { count: 0 };
+  }) as any;
+
+  const failingRedis = {
+    set: async () => { throw new Error('ECONNREFUSED'); },
+    eval: async () => 0,
+  };
+
+  try {
+    const deletedCount = await cleanupOldEvents(false, failingRedis);
+    t.equal(deletedCount, 0, 'a Redis outage degrades to "skip this cycle", not a thrown error');
+    t.equal(deleteManyCalled, false);
+  } finally {
     prisma.indexedEvent.deleteMany = origDeleteMany;
   }
   t.end();
