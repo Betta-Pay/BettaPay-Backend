@@ -95,7 +95,7 @@ const fastifyInstance = Fastify({
 export const fastify = fastifyInstance;
 installCrashHandlers(fastify.log);
 registerRequestId(fastify);
-const pool = new pg.Pool({
+export const pool = new pg.Pool({
   connectionString: buildPrismaConnectionUrl(
     env.DATABASE_URL,
     env.DATABASE_POOL_SIZE,
@@ -163,14 +163,23 @@ const pollCyclesCounter = new promClient.Counter({
   labelNames: ["status"] as const,
 });
 
-const metricsServer = startMetricsServer({
-  appPort: PORT,
-  metricsPort: env.METRICS_PORT,
-  contentType: promClient.register.contentType,
-  getMetrics: () => promClient.register.metrics(),
-  log: fastify.log,
-  scrapeToken: env.METRICS_SCRAPE_TOKEN,
+// #1251: declared alongside this file's other counters — used by
+// `preparePolledEvent` (see its own doc comment) but was previously never
+// declared anywhere, a necessary prerequisite fix for the brace-nesting
+// bug this issue also required correcting (see #1238, not claimed here).
+const indexerValidationErrorsTotal = new promClient.Counter({
+  name: "indexer_validation_errors_total",
+  help: "Total events that failed schema validation, by contract and type",
+  labelNames: ["contractId", "type"] as const,
 });
+
+// #1251: previously bound at import time, which makes the metrics port a
+// side effect of merely loading this module (e.g. in tests) rather than of
+// actually starting the service. Declared here, started from `start()`.
+let metricsServer: ReturnType<typeof startMetricsServer> | undefined;
+// #1251: the Redis memory monitor's own `setInterval` handle, stopped on
+// shutdown so the process can actually exit.
+let memoryMonitor: { stop: () => void } | undefined;
 
 let latestLedgerCursor: number | undefined = undefined;
 let latestLedgerSequence: number | undefined = undefined;
@@ -688,7 +697,7 @@ export async function runReplayJob(
   }
 }
 
-const replayWorker = new Worker(
+export const replayWorker = new Worker(
   "indexer-replays",
   async (job) => {
     await runReplayJob(job.id!, job.data as ReplayJobData);
@@ -2127,41 +2136,6 @@ function resolveConfiguredStartLedger(
 }
 
 /**
- * Executes a single poll cycle under a Redis distributed leader lock (#1057).
- *
- * Guarantees:
- *   1. Only one replica polls at a time (Redis SET NX PX + atomic Lua release).
- *   2. Never falls back to startLedger: 0 when latestLedgerCursor is null/undefined;
- *      uses configured INDEX_FROM_LEDGER or the latest ledger sequence from RPC.
- *   3. Only advances latestLedgerCursor after flushIndexedEvents commits.
- *
- * @internal exported for testing
- */
-export async function runPollCycle(
-  deps: PollCycleDependencies = {},
-): Promise<number> {
-  const redisClient = deps.redis ?? sharedRedis;
-  const rpcServer = deps.rpcServer ?? server;
-  const flushEvents = deps.flushEvents ?? flushIndexedEvents;
-  const dispatchWebhooks =
-    deps.dispatchWebhooks ?? dispatchPendingWebhookDeliveries;
-  const getCursor = deps.getCursor ?? (() => latestLedgerCursor);
-  const setCursor =
-    deps.setCursor ??
-    ((next: number | undefined) => {
-      latestLedgerCursor = next;
-    });
-  const getLatestSequence =
-    deps.getLatestSequence ?? (() => latestLedgerSequence);
-  const setLatestSequence =
-    deps.setLatestSequence ??
-    ((seq: number | undefined) => {
-      latestLedgerSequence = seq;
-    });
-  const getIndexFromLedger =
-    deps.getIndexFromLedger ?? (() => env.INDEX_FROM_LEDGER);
-
-/**
  * Races `promise` against a timeout of `timeoutMs` milliseconds, always
  * clearing the `setTimeout` handle in `finally` so successful polls never
  * leak pending timers (#1058).
@@ -2263,7 +2237,42 @@ export function preparePolledEvent(
   };
 }
 
-async function pollEvents() {
+/**
+ * Executes a single poll cycle under a Redis distributed leader lock (#1057).
+ *
+ * Guarantees:
+ *   1. Only one replica polls at a time (Redis SET NX PX + atomic Lua release).
+ *   2. Never falls back to startLedger: 0 when latestLedgerCursor is null/undefined;
+ *      uses configured INDEX_FROM_LEDGER or the latest ledger sequence from RPC.
+ *   3. Only advances latestLedgerCursor after flushIndexedEvents commits.
+ *
+ * @internal exported for testing
+ */
+export async function runPollCycle(
+  deps: PollCycleDependencies = {},
+): Promise<number> {
+  const redisClient = deps.redis ?? sharedRedis;
+  const rpcServer = deps.rpcServer ?? server;
+  const flushEvents = deps.flushEvents ?? flushIndexedEvents;
+  const dispatchWebhooks =
+    deps.dispatchWebhooks ?? dispatchPendingWebhookDeliveries;
+  const getCursor = deps.getCursor ?? (() => latestLedgerCursor);
+  const setCursor =
+    deps.setCursor ??
+    ((next: number | undefined) => {
+      latestLedgerCursor = next;
+    });
+  const getLatestSequence =
+    deps.getLatestSequence ?? (() => latestLedgerSequence);
+  const setLatestSequence =
+    deps.setLatestSequence ??
+    ((seq: number | undefined) => {
+      latestLedgerSequence = seq;
+    });
+  const getIndexFromLedger =
+    deps.getIndexFromLedger ?? (() => env.INDEX_FROM_LEDGER);
+
+
   const pollStart = Date.now();
   let aborted = false;
 
@@ -2506,9 +2515,17 @@ async function pollEvents() {
   }
 }
 
+// #1251: previously nothing stopped this self-rescheduling chain on
+// shutdown, so a pending `setTimeout` could still fire `runPollCycle` after
+// `prisma`/the pg pool had already been torn down. `pollTimer` lets
+// `shutdown()` cancel a still-pending tick; the `shuttingDown` check stops a
+// tick that is already in flight from scheduling another one.
+let pollTimer: ReturnType<typeof setTimeout> | undefined;
+
 async function pollEvents() {
   const nextDelayMs = await runPollCycle();
-  setTimeout(pollEvents, nextDelayMs);
+  if (shuttingDown) return;
+  pollTimer = setTimeout(pollEvents, nextDelayMs);
 }
 
 /**
@@ -2721,6 +2738,17 @@ export async function discoverStartLedger(): Promise<number> {
 
 const start = async () => {
   try {
+    // #1251: started here instead of at import time (see the `metricsServer`
+    // declaration above).
+    metricsServer = startMetricsServer({
+      appPort: PORT,
+      metricsPort: env.METRICS_PORT,
+      contentType: promClient.register.contentType,
+      getMetrics: () => promClient.register.metrics(),
+      log: fastify.log,
+      scrapeToken: env.METRICS_SCRAPE_TOKEN,
+    });
+
     // #519 — log active feature flags at startup so the deployed flag set is
     // always visible in the service logs.
     logFeatureFlags(fastify.log);
@@ -2743,8 +2771,9 @@ const start = async () => {
       ],
     });
 
-    // #387 — Redis memory monitoring
-    startRedisMemoryMonitor(redisHealth, fastify.log);
+    // #387 / #1251 — Redis memory monitoring; the returned handle is stopped
+    // on shutdown instead of being discarded (it owns its own setInterval).
+    memoryMonitor = startRedisMemoryMonitor(redisHealth, fastify.log);
 
     // #352 — smart startup ledger discovery
     latestLedgerCursor = await discoverStartLedger();
@@ -2759,7 +2788,9 @@ const start = async () => {
   }
 };
 
-const shutdown = async (signal: string) => {
+// #1251: exported for testing only, so the drain/disconnect ordering fix
+// can be verified without a real Postgres/Redis connection.
+export const shutdown = async (signal: string) => {
   if (shuttingDown) return;
   shuttingDown = true;
 
@@ -2775,10 +2806,18 @@ const shutdown = async (signal: string) => {
   forceExit.unref?.();
 
   try {
-    // Stop poll/replay loops before closing connections
+    // #1251: stop everything that can schedule new DB/queue work *before*
+    // touching prisma or the pg pool. The previous order called
+    // `prisma.$disconnect()` first, while `replayWorker`/`webhookWorker`
+    // could still be mid-job — a worker racing the disconnect produced
+    // mid-job "Engine is not yet connected" / connection-closed errors
+    // instead of draining cleanly.
     stopCleanupScheduler();
+    if (pollTimer !== undefined) {
+      clearTimeout(pollTimer);
+    }
+    memoryMonitor?.stop();
 
-    await prisma.$disconnect();
     await replayQueue.close();
     await closeWorkerWithTimeout(
       replayWorker,
@@ -2797,8 +2836,20 @@ const shutdown = async (signal: string) => {
     // otherwise its Redis connection outlives the process teardown sequence.
     await webhookQueueEvents.close();
     await dlqQueue.close();
+
+    // Workers are fully drained now, so it's safe to tear down the database.
+    await prisma.$disconnect();
+    // #1251: `prisma.$disconnect()` releases Prisma's own handle on the pool
+    // but does not close the underlying `pg.Pool` itself (it's owned by this
+    // file, not by Prisma, since it's constructed explicitly for the
+    // `@prisma/adapter-pg` driver adapter) — leaving it open kept the
+    // process alive after every other connection had closed.
+    await pool.end();
+
     await fastify.close();
-    await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
+    if (metricsServer) {
+      await new Promise<void>((resolve) => metricsServer!.close(() => resolve()));
+    }
 
     clearTimeout(forceExit);
     process.exit(0);
