@@ -3,7 +3,15 @@
  * Provides helpers for interacting with the Stellar blockchain
  */
 
-import { StrKey, Keypair } from '@stellar/stellar-sdk';
+import {
+  StrKey,
+  Keypair,
+  Contract,
+  Networks,
+  TransactionBuilder,
+  nativeToScVal,
+  rpc as sorobanRpc,
+} from '@stellar/stellar-sdk';
 
 type Amount = string;
 type Stroops = string;
@@ -222,4 +230,112 @@ export function buildHorizonUrl(
 export function horizonUrlBuilder(network: StellarNetwork, resource: string, params?: Record<string, unknown>): string {
   if (!Object.values(StellarNetwork).includes(network)) throw new TypeError(`Unsupported Stellar network: ${String(network)}`);
   return buildHorizonUrl(HORIZON_URLS[network], resource, params);
+}
+
+export class SorobanSettlementError extends Error {
+  constructor(
+    message: string,
+    public readonly retryable: boolean,
+    public readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'SorobanSettlementError';
+  }
+}
+
+export interface ExecuteSorobanSettlementParams {
+  settlementId: string;
+  merchantId: string;
+  asset: string;
+  grossAmount: string;
+  contractId: string;
+  adminSecret: string;
+  rpcUrl?: string;
+  networkPassphrase?: string;
+}
+
+/**
+ * Builds, simulates, signs with ADMIN_SECRET, submits, and confirms a Soroban
+ * settlement transaction against SETTLEMENT_CONTRACT_ID (#1220).
+ */
+export async function executeSorobanSettlement(
+  params: ExecuteSorobanSettlementParams,
+): Promise<{ txHash: string }> {
+  const {
+    settlementId,
+    merchantId,
+    asset,
+    grossAmount,
+    contractId,
+    adminSecret,
+    rpcUrl = 'https://soroban-testnet.stellar.org',
+    networkPassphrase = Networks.TESTNET,
+  } = params;
+
+  if (!StrKey.isValidContract(contractId)) {
+    throw new SorobanSettlementError(`Invalid Soroban contract ID: ${contractId}`, false);
+  }
+  if (!StrKey.isValidEd25519SecretSeed(adminSecret)) {
+    throw new SorobanSettlementError('Invalid ADMIN_SECRET seed', false);
+  }
+
+  const signer = Keypair.fromSecret(adminSecret);
+  const server = new sorobanRpc.Server(rpcUrl);
+  const account = await server.getAccount(signer.publicKey());
+  const contract = new Contract(contractId);
+  const amountStroops = BigInt(toStellarAmount(grossAmount, 7));
+
+  const tx = new TransactionBuilder(account, {
+    fee: '100000',
+    networkPassphrase,
+  })
+    .addOperation(
+      contract.call(
+        'settle',
+        nativeToScVal(settlementId, { type: 'string' }),
+        nativeToScVal(merchantId, { type: 'string' }),
+        nativeToScVal(asset, { type: 'string' }),
+        nativeToScVal(amountStroops, { type: 'i128' }),
+      ),
+    )
+    .setTimeout(60)
+    .build();
+
+  const simulated = await server.simulateTransaction(tx);
+  if (sorobanRpc.Api.isSimulationError(simulated)) {
+    throw new SorobanSettlementError(
+      `Soroban simulation failed: ${simulated.error}`,
+      false,
+    );
+  }
+
+  const prepared = sorobanRpc.assembleTransaction(tx, simulated).build();
+  prepared.sign(signer);
+
+  const sent = await server.sendTransaction(prepared);
+  if (sent.status === 'ERROR') {
+    throw new SorobanSettlementError(
+      `Soroban submit failed: ${JSON.stringify(sent.errorResult ?? 'unknown')}`,
+      true,
+    );
+  }
+
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const res = await server.getTransaction(sent.hash);
+    if (res.status === sorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+      return { txHash: sent.hash };
+    }
+    if (res.status === sorobanRpc.Api.GetTransactionStatus.FAILED) {
+      throw new SorobanSettlementError(
+        `Soroban transaction ${sent.hash} failed on-chain`,
+        false,
+      );
+    }
+  }
+
+  throw new SorobanSettlementError(
+    `Soroban transaction ${sent.hash} confirmation timed out`,
+    true,
+  );
 }

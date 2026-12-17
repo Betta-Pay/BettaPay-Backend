@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@bettapay/shared-types": "workspace:^",
+    "@bettapay/stellar-utils": "workspace:*",
     "@bettapay/validation": "workspace:*",
     "@bettapay/webhook-delivery": "workspace:*",
     "@bettapay/worker-shutdown": "workspace:*",
@@ -22,6 +23,7 @@
     "@fastify/rate-limit": "^10.0.0",
     "@prisma/adapter-pg": "^7.8.0",
     "@prisma/client": "^7.8.0",
+    "@stellar/stellar-sdk": "^16.0.1",
     "bignumber.js": "^9.1.0",
     "bullmq": "^5.79.1",
     "fastify": "^5.8.5",

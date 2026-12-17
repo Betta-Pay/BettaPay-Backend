@@ -33,7 +33,7 @@ export async function reapStuckSettlements(
   for (;;) {
     const stuck = await prisma.settlement.findMany({
       where: { status: 'processing', initiatedAt: { lt: stuckBefore } },
-      select: { id: true },
+      select: { id: true, merchantId: true, grossAmount: true, asset: true },
       orderBy: { id: 'asc' },
       take: REAP_BATCH,
     });
@@ -46,7 +46,12 @@ export async function reapStuckSettlements(
       });
       if (claimed.count !== 1) continue; // another run already reaped it
 
-      await queue.add('process-settlement', { id: row.id });
+      await queue.add('process-settlement', {
+        id: row.id,
+        merchantId: row.merchantId,
+        grossAmount: row.grossAmount,
+        asset: row.asset,
+      });
       settlementReapedCounter.inc();
       reapedCount++;
     }
