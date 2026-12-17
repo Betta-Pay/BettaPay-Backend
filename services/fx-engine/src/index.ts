@@ -75,12 +75,14 @@ const FALLBACK_RATES: Record<string, number> = {
   USDC: 1545.5,
   EURT: 1680.2,
   NGN: 1.0,
+  XLM: 61.2,
 };
 
 const CURRENCY_DISPLAY_NAMES: Record<string, string> = {
   USDC: "USD Coin",
   EURT: "Euro Tether",
   NGN: "Nigerian Naira",
+  XLM: "Stellar Lumens",
 };
 
 const SUPPORTED_CURRENCIES = Object.keys(FALLBACK_RATES);
@@ -302,6 +304,7 @@ const RATE_FETCH_TIMEOUT_MS = 10_000;
 const ASSET_ID_TO_KEY: Record<string, string> = {
   "usd-coin": "USDC",
   "tether-eurt": "EURT",
+  "stellar": "XLM",
   // NGN is the base currency (rate === 1.0) and not fetched.
 };
 
@@ -364,6 +367,51 @@ function getCircuitBreakerState(cooldownMs: number): CircuitBreakerState {
   return circuitBreakers.getState(RATES_ROUTE, cooldownMs);
 }
 
+async function fetchFromBackupProvider(): Promise<Record<string, number> | null> {
+  if (!env.BACKUP_RATES_API_URL) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), RATE_FETCH_TIMEOUT_MS);
+  const startedAt = Date.now();
+
+  try {
+    const res = await fetch(env.BACKUP_RATES_API_URL, {
+      signal: controller.signal,
+      headers: env.BACKUP_RATES_API_KEY ? { "X-API-Key": env.BACKUP_RATES_API_KEY } : undefined,
+    });
+
+    if (!res.ok) {
+      fastify.log.warn({ status: res.status, url: env.BACKUP_RATES_API_URL }, 'Backup rates API error');
+      return null;
+    }
+
+    const body = (await res.json()) as Record<string, Record<string, number>>;
+    const fetched: Record<string, number> = {};
+
+    for (const [assetId, byVs] of Object.entries(body)) {
+      const key = ASSET_ID_TO_KEY[assetId];
+      if (!key) continue;
+      const value = byVs?.ngn;
+      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
+      fetched[key] = value;
+    }
+
+    if (Object.keys(fetched).length === 0) {
+      fastify.log.warn({ body }, 'Backup rates API response had no recognised assets');
+      return null;
+    }
+
+    fastify.log.info({ assets: Object.keys(fetched) }, 'Successfully fetched rates from backup provider');
+    return fetched;
+  } catch (err) {
+    const e = err as Error;
+    fastify.log.warn({ err: e.message }, 'Backup rates fetch failed');
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function fetchBaseRates(): Promise<Record<string, number> | null> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), RATE_FETCH_TIMEOUT_MS);
@@ -373,6 +421,21 @@ async function fetchBaseRates(): Promise<Record<string, number> | null> {
     if (!res.ok) {
       const msg = `RATES_API_URL responded ${res.status} ${res.statusText}`;
       fastify.log.warn({ status: res.status, url: env.RATES_API_URL }, msg);
+
+      // Try backup provider on primary failure
+      const backupResult = await fetchFromBackupProvider();
+      if (backupResult) {
+        lastRefresh = {
+          at: Date.now(),
+          ok: true,
+          durationMs: Date.now() - startedAt,
+        };
+        lastSuccessfulFetch = Date.now();
+        fallbackStartTime = null;
+        fallbackTracker.recordLive();
+        return backupResult;
+      }
+
       lastRefresh = {
         at: Date.now(),
         ok: false,
@@ -394,6 +457,21 @@ async function fetchBaseRates(): Promise<Record<string, number> | null> {
     if (Object.keys(fetched).length === 0) {
       const msg = "RATES_API_URL response had no recognised assets";
       fastify.log.warn({ body }, msg);
+
+      // Try backup provider if primary returned no assets
+      const backupResult = await fetchFromBackupProvider();
+      if (backupResult) {
+        lastRefresh = {
+          at: Date.now(),
+          ok: true,
+          durationMs: Date.now() - startedAt,
+        };
+        lastSuccessfulFetch = Date.now();
+        fallbackStartTime = null;
+        fallbackTracker.recordLive();
+        return backupResult;
+      }
+
       lastRefresh = {
         at: Date.now(),
         ok: false,
@@ -418,6 +496,21 @@ async function fetchBaseRates(): Promise<Record<string, number> | null> {
         ? "RATES_API_URL fetch timed out"
         : `RATES_API_URL fetch failed: ${e.message}`;
     fastify.log.warn({ err: e.message }, msg);
+
+    // Try backup provider on primary error
+    const backupResult = await fetchFromBackupProvider();
+    if (backupResult) {
+      lastRefresh = {
+        at: Date.now(),
+        ok: true,
+        durationMs: Date.now() - startedAt,
+      };
+      lastSuccessfulFetch = Date.now();
+      fallbackStartTime = null;
+      fallbackTracker.recordLive();
+      return backupResult;
+    }
+
     lastRefresh = {
       at: Date.now(),
       ok: false,
@@ -1597,15 +1690,29 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
     const rateBatchId = cache.batchIds[stored.from] ?? '';
     const quotedRate = stored.unroundedRate ?? parseFloat(stored.rate);
 
-    // Fail-open: if market rate is unavailable (fallback mode), accept by expiry
-    let valid: boolean;
-    if (fallbackStartTime !== null) {
-      valid = now <= stored.expiresAt;
-    } else {
-      const deviation =
-        (Math.abs(currentRate - quotedRate) / quotedRate) * 10000;
-      valid = now <= stored.expiresAt && deviation <= slippageBps;
+    // Validate expiry first (required in both live and fallback modes)
+    if (now > stored.expiresAt) {
+      return {
+        valid: false,
+        stale: true,
+        quoteId: stored.quoteId,
+        fallbackAccepted: fallbackStartTime !== null,
+        from: stored.from,
+        to: stored.to,
+        rate: stored.rate,
+        currentRate: currentRate.toFixed(8),
+        slippageBps,
+        slippageLimit: (slippageBps / 10_000).toFixed(4),
+        expiresAt:     new Date(stored.expiresAt).toISOString(),
+        rateBatchId,
+      };
     }
+
+    // Validate rate drift in both live and fallback modes
+    // Admin overrides should be respected even in fallback
+    const deviation =
+      (Math.abs(currentRate - quotedRate) / quotedRate) * 10000;
+    const valid = deviation <= slippageBps;
 
     return {
       valid,
