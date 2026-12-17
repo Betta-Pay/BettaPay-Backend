@@ -45,6 +45,7 @@ import {
   getPrismaLogLevels,
   setupPrismaQueryLogging,
   buildPrismaConnectionUrl,
+  applyReadReplicas,
   connectWithRetry,
   registerRequestId,
   createLoggerOptions,
@@ -686,7 +687,10 @@ export function getDefaultPrisma(): PrismaClient {
       connectionTimeoutMillis: env.DATABASE_POOL_TIMEOUT * 1000,
     });
     const adapter = new PrismaPg(sharedPgPool);
-    defaultPrisma = new PrismaClient({ adapter, log: getPrismaLogLevels() });
+    defaultPrisma = applyReadReplicas(
+      new PrismaClient({ adapter, log: getPrismaLogLevels() }),
+      env.DATABASE_READ_REPLICA_URL,
+    );
     startPrismaPoolMetricsCollector(
       sharedPgPool,
       promClient.register,

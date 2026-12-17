@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import {
+  applyReadReplicas,
   buildPrismaConnectionUrl,
   connectWithRetry,
   getPrismaLogLevels,
@@ -267,4 +268,59 @@ test('rotation logged at warn level', async () => {
 test('getActiveConnectionUrl returns primary URL when no rotation', () => {
   resetRotation();
   assert.strictEqual(getActiveConnectionUrl('postgres://primary/db'), 'postgres://primary/db');
+});
+
+// #1255 — applyReadReplicas is wired into services but was never exercised.
+test('applyReadReplicas returns the client unchanged when no replica URL is configured', () => {
+  let extendsCalled = false;
+  const client = {
+    $extends() {
+      extendsCalled = true;
+      return this;
+    },
+  };
+
+  const result = applyReadReplicas(client, undefined);
+
+  assert.strictEqual(result, client);
+  assert.strictEqual(extendsCalled, false);
+});
+
+test('applyReadReplicas warns at most once per client when no replica URL is configured', () => {
+  const warnings: string[] = [];
+  const logger = { warn: (_obj: object, msg?: string) => { if (msg) warnings.push(msg); } };
+  const client = { $extends() { return this; } };
+
+  applyReadReplicas(client, undefined, logger);
+  applyReadReplicas(client, null, logger);
+  applyReadReplicas(client, undefined, logger);
+
+  assert.strictEqual(warnings.length, 1);
+  assert.ok(warnings[0].includes('No read-replica configured'));
+});
+
+test('applyReadReplicas extends the client with the configured replica URL', () => {
+  let receivedExtension: unknown;
+  const extendedClient = { extended: true };
+  const client = {
+    $extends(extension: unknown) {
+      receivedExtension = extension;
+      return extendedClient;
+    },
+  };
+
+  const result = applyReadReplicas(client, 'postgres://replica.internal:5432/db');
+
+  assert.strictEqual(result, extendedClient as unknown as typeof client);
+  assert.ok(receivedExtension, 'the read-replica extension must be passed to $extends');
+});
+
+test('applyReadReplicas does not warn once a replica URL is configured', () => {
+  const warnings: string[] = [];
+  const logger = { warn: (_obj: object, msg?: string) => { if (msg) warnings.push(msg); } };
+  const client = { $extends() { return this; } };
+
+  applyReadReplicas(client, 'postgres://replica.internal:5432/db', logger);
+
+  assert.strictEqual(warnings.length, 0);
 });
