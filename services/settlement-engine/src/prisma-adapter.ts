@@ -88,20 +88,28 @@ export type CreateSettlementInput = Prisma.SettlementUncheckedCreateInput;
 async function withQueryTimeout<T>(
   prisma: PrismaLike,
   operation: string,
-  fn: () => Promise<T>,
+  fn: (tx: PrismaLike) => Promise<T>,
   timeoutMs: number = SETTLEMENT_QUERY_TIMEOUT_MS,
 ): Promise<T> {
   try {
-    // Set statement timeout for this query
+    // SET LOCAL statement_timeout only takes effect inside an explicit
+    // BEGIN...COMMIT block (#1232). When given a top-level PrismaClient, wrap
+    // the query in prisma.$transaction so PostgreSQL scopes the timeout to
+    // the transaction and automatically resets it on commit/rollback without
+    // leaking to pooled connections.
+    if ('$transaction' in prisma && typeof prisma.$transaction === 'function') {
+      return await (prisma as PrismaClient).$transaction(async (tx) => {
+        if (typeof (tx as any).$executeRawUnsafe === 'function') {
+          await (tx as any).$executeRawUnsafe(`SET LOCAL statement_timeout = '${timeoutMs}ms'`);
+        }
+        return await fn(tx);
+      });
+    }
+
     if (typeof (prisma as any).$executeRawUnsafe === 'function') {
       await (prisma as any).$executeRawUnsafe(`SET LOCAL statement_timeout = '${timeoutMs}ms'`);
     }
-    const result = await fn();
-    // Clear the timeout after successful query
-    if (typeof (prisma as any).$executeRawUnsafe === 'function') {
-      await (prisma as any).$executeRawUnsafe(`SET LOCAL statement_timeout = 0`);
-    }
-    return result;
+    return await fn(prisma);
   } catch (err: unknown) {
     const error = err as DatabaseErrorLike;
     // PostgreSQL error code 57014 = query_canceled (statement timeout)
@@ -127,9 +135,9 @@ export async function createSettlementWithUniqueGuard(
   prisma: PrismaLike,
   data: CreateSettlementInput,
 ): Promise<Settlement> {
-  return withQueryTimeout(prisma, 'createSettlement', async () => {
+  return withQueryTimeout(prisma, 'createSettlement', async (tx) => {
     try {
-      return await prisma.settlement.create({ data });
+      return await tx.settlement.create({ data });
     } catch (err: unknown) {
       const error = err as DatabaseErrorLike;
       if (error?.code === 'P2002') {
@@ -137,14 +145,14 @@ export async function createSettlementWithUniqueGuard(
         // keyed by id or idempotencyKey, whichever is present in the payload.
         const id = typeof data.id === 'string' ? data.id : undefined;
         const existingById = id
-          ? await prisma.settlement.findUnique({ where: { id } })
+          ? await tx.settlement.findUnique({ where: { id } })
           : null;
         if (existingById) return existingById;
 
         const idempotencyKey =
           typeof data.idempotencyKey === 'string' ? data.idempotencyKey : undefined;
         if (idempotencyKey) {
-          const existingByKey = await prisma.settlement.findUnique({
+          const existingByKey = await tx.settlement.findUnique({
             where: { idempotencyKey },
           });
           if (existingByKey) return existingByKey;
@@ -224,8 +232,8 @@ export async function updateSettlementWithOptimisticLock<
     data: T;
   },
 ): Promise<Settlement> {
-  return withQueryTimeout(prisma, 'updateSettlement', async () => {
-    const result = await prisma.settlement.updateMany({
+  return withQueryTimeout(prisma, 'updateSettlement', async (tx) => {
+    const result = await tx.settlement.updateMany({
       where: { id, version: expectedVersion },
       data: { ...data, version: { increment: 1 } } as Prisma.SettlementUncheckedUpdateManyInput,
     });
@@ -234,7 +242,7 @@ export async function updateSettlementWithOptimisticLock<
       throw new VersionConflictError('Settlement', id, expectedVersion);
     }
 
-    const updated = await prisma.settlement.findUnique({ where: { id } });
+    const updated = await tx.settlement.findUnique({ where: { id } });
     if (!updated) {
       throw new VersionConflictError('Settlement', id, expectedVersion);
     }

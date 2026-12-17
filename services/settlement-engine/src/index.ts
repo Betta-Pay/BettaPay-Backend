@@ -50,7 +50,13 @@ import type {
   ReconcileDiffResult,
   ReconcileRecordLike,
 } from './settlement-amounts.js';
-import { buildSettlementWebhookData } from './webhook-payload.js';
+import { buildSettlementWebhookData, resolveSettlementSigningSecret } from './webhook-payload.js';
+import {
+  buildSettlementIdempotencyKey,
+  buildBulkIdempotencyKey,
+  buildBulkResponseIdempotencyKey,
+  compensateBulkQueueFailure,
+} from './settlement-idempotency.js';
 import {
   createSettlementWithUniqueGuard,
   updateSettlementWithOptimisticLock,
@@ -217,6 +223,7 @@ const redis = createRedisClient(env.REDIS_URL, fastify.log, {
   shared: true,
   healthState: redisHealthState,
 });
+merchantCache.attachRedis(redis);
 
 // Placeholder for settlement reaper stop function (defined during start())
 let stopReaper: (() => Promise<void>) | null = null;
@@ -531,11 +538,29 @@ export const baseSettlementProcessor = async (job: Job): Promise<void> => {
 
     if (updatedSettlement.webhookUrl) {
       const eventId = `settlement:${updatedSettlement.id}:completed`;
+      const [merchantForWebhook, subscriptionForWebhook] = await Promise.all([
+        prisma.merchant.findUnique({ where: { id: updatedSettlement.merchantId } }).catch(() => null),
+        typeof prisma.webhookSubscription?.findFirst === 'function'
+          ? prisma.webhookSubscription
+              .findFirst({
+                where: {
+                  merchantId: updatedSettlement.merchantId,
+                  url: updatedSettlement.webhookUrl,
+                },
+              })
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const signingSecret = resolveSettlementSigningSecret(
+        merchantForWebhook,
+        subscriptionForWebhook,
+      );
       await webhookQueue.add('deliver', {
         eventId,
         url: updatedSettlement.webhookUrl,
         event: { event: 'settlement.completed', data: buildSettlementWebhookData(updatedSettlement) },
         headers: extractWebhookHeaders({ webhookHeaders: updatedSettlement.webhookHeaders }),
+        signingSecret,
         traceId: job.data.traceId,
       });
     }
@@ -549,12 +574,30 @@ export const baseSettlementProcessor = async (job: Job): Promise<void> => {
     if (updatedSettlement?.webhookUrl) {
       // Best-effort enqueue — don't let a queue error mask the original failure.
       const eventId = `settlement:${updatedSettlement.id}:failed`;
+      const [merchantForWebhook, subscriptionForWebhook] = await Promise.all([
+        prisma.merchant.findUnique({ where: { id: updatedSettlement.merchantId } }).catch(() => null),
+        typeof prisma.webhookSubscription?.findFirst === 'function'
+          ? prisma.webhookSubscription
+              .findFirst({
+                where: {
+                  merchantId: updatedSettlement.merchantId,
+                  url: updatedSettlement.webhookUrl,
+                },
+              })
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const signingSecret = resolveSettlementSigningSecret(
+        merchantForWebhook,
+        subscriptionForWebhook,
+      );
       await webhookQueue.add('deliver', {
         eventId,
         url: updatedSettlement.webhookUrl,
         traceId: job.data.traceId,
         event: { event: 'settlement.failed', data: buildSettlementWebhookData(updatedSettlement) },
         headers: extractWebhookHeaders({ webhookHeaders: updatedSettlement.webhookHeaders }),
+        signingSecret,
       }).catch((err: unknown) => {
         log.error({ err, settlementId }, 'Failed to enqueue failure webhook');
       });
@@ -1484,7 +1527,7 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
     if (isMerchantBlocked(merchant)) {
       return reply.code(403).send(createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
     }
-    if (merchant.kycStatus === 'rejected') {
+    if ((merchant as { status?: string }).status === 'suspended' || merchant.kycStatus === 'rejected') {
       return reply.code(403).send(createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
     }
 
@@ -1555,6 +1598,9 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
 
     const rawIdempotencyKey = request.headers['idempotency-key'];
     const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
+    const scopedIdempotencyKey = idempotencyKey
+      ? buildSettlementIdempotencyKey(d.merchantId, idempotencyKey)
+      : undefined;
 
     const settlementId = 'set_' + crypto.randomUUID().replace(/-/g, '');
 
@@ -1581,7 +1627,7 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
 
       if (claimed === null) {
         // Another request atomically claimed this idempotency key first
-        const existingId = await redis.get(`idempotency:${idempotencyKey}`).catch(() => null);
+        const existingId = await redis.get(scopedIdempotencyKey).catch(() => null);
         if (existingId) {
           const existingSettlement = await prisma.settlement.findUnique({
             where: { id: existingId },
@@ -1611,8 +1657,8 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
       webhookUrl,
       webhookHeaders: webhookHeaders as any,
       feeSnapshot: feeSnapshot as any,
-      idempotencyKey: idempotencyKey ?? undefined,
-      idempotencyKeyExpiresAt: idempotencyKey ? new Date(Date.now() + 86400_000) : undefined,
+      idempotencyKey: scopedIdempotencyKey,
+      idempotencyKeyExpiresAt: scopedIdempotencyKey ? new Date(Date.now() + 86400_000) : undefined,
     });
 
     // The DB unique guard returned a pre-existing settlement for this key
@@ -1653,6 +1699,12 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
 
     const rawIdempotencyKey = request.headers['idempotency-key'];
     const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
+    const bulkIdempotencyKey = idempotencyKey
+      ? buildBulkIdempotencyKey(d.merchantId, idempotencyKey)
+      : null;
+    const bulkResponseKey = idempotencyKey
+      ? buildBulkResponseIdempotencyKey(d.merchantId, idempotencyKey)
+      : null;
     const payloadHash = idempotencyKey ? crypto.createHash('sha256').update(JSON.stringify(d)).digest('hex') : null;
 
     // True once THIS request holds the idempotency lock, so a 4xx rejection can
@@ -1673,12 +1725,12 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
         const claimed = await redis.set(`idempotency:bulk:${idempotencyKey}`, payloadHash, 'EX', 86400, 'NX');
         idempotencyLockHeld = claimed !== null;
         if (claimed === null) {
-          const existingHash = await redis.get(`idempotency:bulk:${idempotencyKey}`);
+          const existingHash = await redis.get(bulkIdempotencyKey);
           if (existingHash && existingHash !== payloadHash) {
             return reply.code(409).send(createErrorResponse('IDEMPOTENCY_PAYLOAD_MISMATCH', 'Idempotency key already used with a different payload'));
           }
 
-          const existingResponse = await redis.get(`idempotency:bulk_res:${idempotencyKey}`);
+          const existingResponse = await redis.get(bulkResponseKey);
           if (existingResponse) {
             return reply.code(200).send(JSON.parse(existingResponse));
           }
@@ -1866,27 +1918,61 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
         }
       });
 
-      // Enqueue one job per created settlement in a single round trip (#714).
-      // `addBulk` is all-or-nothing for the call itself, which matches the
-      // surrounding transaction's semantics: either every job is accepted by
-      // the queue or the failure is logged once and the request still returns.
-      const jobs: { name: string; data: SettlementJobData; opts: BulkJobOptions }[] =
-        validItems.map((item) => ({
-          name: 'process-settlement',
-          data: {
-            id: item.id,
-            merchantId: d.merchantId,
-            grossAmount: item.grossAmount,
-            asset: item.asset,
-          },
-          opts: {} as BulkJobOptions,
-        }));
-      await settlementQueue.addBulk(jobs).catch((err) => {
-        request.log.error(
-          { err, count: jobs.length, batchId },
-          'Failed to enqueue bulk settlement jobs',
-        );
+    await prisma.$transaction(async (tx) => {
+      for (const item of validItems) {
+        await createSettlementWithUniqueGuard(tx, {
+          id: item.id,
+          merchantId: d.merchantId,
+          totalAmount: item.grossAmount,
+          grossAmount: item.grossAmount,
+          feeAmount: item.feeAmount,
+          netAmount: item.netAmount,
+          feeBps: item.feeBps,
+          asset: item.asset,
+          status: 'pending',
+          webhookUrl,
+          webhookHeaders: webhookHeaders as any,
+          batchId,
+        });
+      }
+    });
+
+    // Enqueue one job per created settlement in a single round trip (#714).
+    // If addBulk fails, compensate by deleting the orphaned DB rows and
+    // releasing the idempotency lock so the caller can safely retry (#1231).
+    const jobs: { name: string; data: SettlementJobData; opts: BulkJobOptions }[] =
+      validItems.map((item) => ({
+        name: 'process-settlement',
+        data: {
+          id: item.id,
+          merchantId: d.merchantId,
+          grossAmount: item.grossAmount,
+          asset: item.asset,
+        },
+        opts: {} as BulkJobOptions,
+      }));
+    try {
+      await settlementQueue.addBulk(jobs);
+    } catch (err) {
+      request.log.error(
+        { err, count: jobs.length, batchId },
+        'Failed to enqueue bulk settlement jobs — compensating orphaned settlements',
+      );
+      await compensateBulkQueueFailure({
+        prisma,
+        settlementIds: validItems.map((item) => item.id),
+        redis,
+        merchantId: d.merchantId,
+        idempotencyKey,
+      }).catch((compErr) => {
+        request.log.error({ err: compErr, batchId }, 'Bulk compensation cleanup failed');
       });
+      return reply.code(503).send(
+        createErrorResponse(
+          'SERVICE_UNAVAILABLE',
+          'Failed to enqueue bulk settlement jobs',
+        ),
+      );
     }
 
     const responsePayload = {
@@ -1898,8 +1984,8 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
       },
     };
 
-    if (idempotencyKey) {
-      await redis.set(`idempotency:bulk_res:${idempotencyKey}`, JSON.stringify(responsePayload), 'EX', 86400).catch(err => {
+    if (bulkResponseKey) {
+      await redis.set(bulkResponseKey, JSON.stringify(responsePayload), 'EX', 86400).catch(err => {
         request.log.error({ err }, 'Redis error saving bulk idempotency response');
       });
     }

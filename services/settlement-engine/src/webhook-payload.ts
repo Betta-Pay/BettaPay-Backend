@@ -1,5 +1,5 @@
 import type { FeeAuditSnapshot } from "./settlement-amounts.js";
-import { feeSnapshotSchema } from "@bettapay/validation";
+import { decryptField, feeSnapshotSchema } from "@bettapay/validation";
 import type { FastifyBaseLogger } from "fastify";
 
 /** The subset of a Settlement row that the webhook payload is built from. */
@@ -78,4 +78,29 @@ export function buildSettlementWebhookData(
     createdAt: s.createdAt ?? null,
     completedAt: s.completedAt ?? null,
   };
+}
+
+/**
+ * Resolves and decrypts the webhook HMAC signing secret from either a
+ * WebhookSubscription row or the merchant's settings object (#1230).
+ */
+export function resolveSettlementSigningSecret(
+  merchant?: { settings?: unknown } | null,
+  subscription?: { signingSecret?: string | null } | null,
+): string | undefined {
+  const settings =
+    merchant?.settings && typeof merchant.settings === "object"
+      ? (merchant.settings as Record<string, unknown>)
+      : undefined;
+
+  const rawSecret =
+    subscription?.signingSecret ??
+    (typeof settings?.signingSecret === "string" ? settings.signingSecret : undefined) ??
+    (typeof settings?.webhookSecret === "string" ? settings.webhookSecret : undefined);
+
+  if (typeof rawSecret !== "string" || rawSecret.length === 0) {
+    return undefined;
+  }
+
+  return decryptField(rawSecret);
 }
