@@ -76,7 +76,7 @@ test('webhook creation and deletion invalidate the cache', async (t) => {
     };
     return fn(tx);
   };
-  prisma.webhookSubscription.findUnique = async () => ({ id: 'fake_id', url: 'https://example.com' }) as any;
+  prisma.webhookSubscription.findUnique = async () => ({ id: 'fake_id', url: 'https://example.com', merchantId: 'mch_a' }) as any;
 
   try {
     const res = await fastify.inject({
@@ -95,7 +95,9 @@ test('webhook creation and deletion invalidate the cache', async (t) => {
 
     const resDel = await fastify.inject({
       method: 'DELETE',
-      url: '/api/webhooks/fake_id',
+      // #1244: ownership is now enforced unconditionally, so a caller
+      // identity is required even in this cache-invalidation test.
+      url: '/api/webhooks/fake_id?merchantId=mch_a',
       headers: { 'x-service-token': process.env.INTER_SERVICE_SECRET || 'test-secret-that-is-at-least-16-chars' },
     });
     t.equal(resDel.statusCode, 204, 'DELETE /api/webhooks/:id succeeds');

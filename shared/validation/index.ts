@@ -647,6 +647,47 @@ export const EnvSchema = z
           path: ["JWT_SECRET"],
         });
       }
+
+      // #1253: JWT_SECRET already rejected its own .env.example placeholder
+      // above, but FIELD_ENCRYPTION_KEY and INTER_SERVICE_SECRET accepted
+      // theirs unchanged. ADMIN_API_KEY has no known .env.example default
+      // (it's optional, with none committed), so it is checked the same
+      // way for defense in depth, but only when a value is actually set.
+      const DEV_PLACEHOLDER_SECRETS = [
+        "change-me-to-a-long-random-encryption-key-before-prod",
+        "dev-inter-service-secret-min-16-chars",
+      ];
+      const DEV_PLACEHOLDER_SUBSTRINGS = [
+        "change-me",
+        "please-change",
+        "development",
+        "dev-",
+      ];
+      const rejectIfDevPlaceholder = (
+        value: string | undefined,
+        fieldName: "FIELD_ENCRYPTION_KEY" | "INTER_SERVICE_SECRET" | "ADMIN_API_KEY",
+      ) => {
+        if (!value) return;
+        if (DEV_PLACEHOLDER_SECRETS.includes(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `${fieldName} cannot be a default development value in production`,
+            path: [fieldName],
+          });
+          return;
+        }
+        const lowerValue = value.toLowerCase();
+        if (DEV_PLACEHOLDER_SUBSTRINGS.some((kw) => lowerValue.includes(kw))) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `${fieldName} cannot contain development placeholders (e.g., 'change-me', 'please-change', 'development', 'dev-')`,
+            path: [fieldName],
+          });
+        }
+      };
+      rejectIfDevPlaceholder(data.FIELD_ENCRYPTION_KEY, "FIELD_ENCRYPTION_KEY");
+      rejectIfDevPlaceholder(data.INTER_SERVICE_SECRET, "INTER_SERVICE_SECRET");
+      rejectIfDevPlaceholder(data.ADMIN_API_KEY, "ADMIN_API_KEY");
     }
   })
   .refine((data) => data.QUOTE_MIN_AGE_MS < data.QUOTE_MAX_LIFETIME_MS, {

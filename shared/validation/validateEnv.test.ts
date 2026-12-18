@@ -181,6 +181,68 @@ test('validateEnv in production succeeds with a strong, complex secret', () => {
   assert.equal(env.JWT_SECRET, strongSecret);
 });
 
+test('validateEnv in production throws for the .env.example FIELD_ENCRYPTION_KEY placeholder', () => {
+  assert.throws(
+    () => validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', FIELD_ENCRYPTION_KEY: 'change-me-to-a-long-random-encryption-key-before-prod' })),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /FIELD_ENCRYPTION_KEY: FIELD_ENCRYPTION_KEY cannot be a default development value in production/);
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production throws for the .env.example INTER_SERVICE_SECRET placeholder', () => {
+  assert.throws(
+    () => validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', INTER_SERVICE_SECRET: 'dev-inter-service-secret-min-16-chars' })),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /INTER_SERVICE_SECRET: INTER_SERVICE_SECRET cannot be a default development value in production/);
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production throws for an ADMIN_API_KEY containing a development placeholder', () => {
+  assert.throws(
+    () => validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', ADMIN_API_KEY: 'a'.repeat(20) + '-please-change' })),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /ADMIN_API_KEY: ADMIN_API_KEY cannot contain development placeholders/);
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production allows a missing (optional) ADMIN_API_KEY', () => {
+  const env = validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', JWT_SECRET: 'P@ssw0rd123_Very_Strong_And_Complex_Key!' }));
+  assert.equal(env.ADMIN_API_KEY, undefined);
+});
+
+test('validateEnv in production succeeds with strong, non-placeholder values for all three secrets', () => {
+  const env = validateEnv(validEnv({
+    NODE_ENV: 'production',
+    ALLOWED_ORIGINS: 'https://localhost:3000',
+    JWT_SECRET: 'P@ssw0rd123_Very_Strong_And_Complex_Key!',
+    FIELD_ENCRYPTION_KEY: 'Qx7!mK2p_random_encryption_material_09',
+    INTER_SERVICE_SECRET: 'Zr4#service_to_service_shared_secret',
+    ADMIN_API_KEY: 'Admin_Key_With_Real_Entropy_8812!',
+  }));
+  assert.equal(env.FIELD_ENCRYPTION_KEY, 'Qx7!mK2p_random_encryption_material_09');
+  assert.equal(env.INTER_SERVICE_SECRET, 'Zr4#service_to_service_shared_secret');
+  assert.equal(env.ADMIN_API_KEY, 'Admin_Key_With_Real_Entropy_8812!');
+});
+
+test('validateEnv allows dev placeholders for FIELD_ENCRYPTION_KEY/INTER_SERVICE_SECRET outside production', () => {
+  const env = validateEnv(validEnv({
+    NODE_ENV: 'development',
+    FIELD_ENCRYPTION_KEY: 'change-me-to-a-long-random-encryption-key-before-prod',
+    INTER_SERVICE_SECRET: 'dev-inter-service-secret-min-16-chars',
+  }));
+  assert.equal(env.FIELD_ENCRYPTION_KEY, 'change-me-to-a-long-random-encryption-key-before-prod');
+  assert.equal(env.INTER_SERVICE_SECRET, 'dev-inter-service-secret-min-16-chars');
+});
+
 test('validateEnv accepts default settlement batching env values', () => {
   const env = validateEnv(validEnv());
   assert.equal(env.BATCH_INTERVAL_SECONDS, 300);
