@@ -6,23 +6,14 @@ import { PrismaClient } from '@prisma/client';
 import pg from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import Redis from 'ioredis';
+import { Queue } from 'bullmq';
 import { buildApp } from '../../src/index.js';
 import { generateTestJwt, createMockSettlementClient } from '../../src/test-utils.js';
 import { createSettlementClient } from '../../src/clients/settlement-client.js';
 
-// ── Environment Configuration ──────────────────────────────────────────────────
-process.env.JWT_SECRET ||= 'super-secret-development-key-please-change';
-process.env.GOOGLE_CLIENT_ID ||= 'local-dev-google-client';
-process.env.INTER_SERVICE_SECRET ||= 'dev-inter-service-secret';
-process.env.DATABASE_URL ||= process.env.DATABASE_URL_TEST || 'postgresql://postgres:postgres@localhost:5432/bettapay_test?schema=public';
-process.env.REDIS_URL ||= 'redis://localhost:6379';
-process.env.SETTLEMENT_CONTRACT_ID ||= 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
-process.env.GOVERNANCE_CONTRACT_ID ||= 'GA_TEST';
-process.env.ADMIN_ADDRESS ||= 'GA_TEST';
-process.env.ADMIN_SECRET ||= 'test-secret';
-
 const DATABASE_URL = process.env.DATABASE_URL;
 const REDIS_URL = process.env.REDIS_URL;
+const E2E_API_URL = process.env.E2E_API_URL;
 
 // ── Database & Redis Clients ───────────────────────────────────────────────────
 function createTestPrismaClient() {
@@ -45,9 +36,113 @@ async function waitUntil(
   return false;
 }
 
+function signTestJwt(payload: Record<string, string>): string {
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const message = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode(payload)}`;
+  const signature = crypto
+    .createHmac('sha256', process.env.JWT_SECRET!)
+    .update(message)
+    .digest('base64url');
+  return `${message}.${signature}`;
+}
+
+test('Real multi-service integration: payment, FX quote, settlement queue, and health', {
+  skip: E2E_API_URL ? false : 'Run via pnpm test:integration to start the Compose stack',
+}, async () => {
+  const { prisma, pool } = createTestPrismaClient();
+  const redis = new Redis(REDIS_URL, { maxRetriesPerRequest: 3 });
+  const queue = new Queue('settlements', { connection: redis });
+
+  try {
+    const merchantId = 'GCFDDJLNBB7YVSMGAMPV5W7NQCWB6BF6EBA7GHVXMAGYGRZ6VH7R5YRQ';
+    const ownerId = 'GC66IZZ6AKNEVGJDBSGCX7RO6FUKUB3HEAR65NHMWAYYPDDHUIGTTUHA';
+    await prisma.merchant.upsert({
+      where: { id: merchantId },
+      create: { id: merchantId, name: 'Multi-service integration merchant', ownerId },
+      update: { name: 'Multi-service integration merchant', ownerId },
+    });
+    await prisma.supportedAsset.upsert({
+      where: { code: 'USDC' },
+      create: {
+        code: 'USDC',
+        contractId: 'C_USDC_TEST_CONTRACT_ID',
+        decimals: 6,
+        name: 'USD Coin',
+        isActive: true,
+      },
+      update: { isActive: true },
+    });
+
+    const authorization = `Bearer ${signTestJwt({ merchantId, ownerId })}`;
+    const paymentResponse = await fetch(`${E2E_API_URL}/api/payments`, {
+      method: 'POST',
+      headers: {
+        authorization,
+        'content-type': 'application/json',
+        'x-csrf-check': '1',
+        'idempotency-key': `e2e-payment-${crypto.randomUUID()}`,
+      },
+      body: JSON.stringify({
+        merchantId,
+        amount: '10.00',
+        asset: 'USDC',
+        convertTo: 'NGN',
+        reference: `e2e-${crypto.randomUUID()}`,
+      }),
+    });
+
+    assert.equal(paymentResponse.status, 201, 'gateway creates the payment');
+    const paymentBody = await paymentResponse.json() as { data?: { id?: string; fxQuote?: { quoteId?: string | null; result?: string } } };
+    assert.ok(paymentBody.data?.id, 'payment response contains the persisted payment');
+    assert.ok(paymentBody.data.fxQuote?.result, 'payment response includes the real FX quote');
+    const payment = await prisma.payment.findUnique({ where: { id: paymentBody.data.id } });
+    assert.equal(payment?.convertTo, 'NGN');
+    assert.equal(payment?.asset, 'USDC');
+
+    const settlementResponse = await fetch(`${E2E_API_URL}/api/settlements`, {
+      method: 'POST',
+      headers: {
+        authorization,
+        'content-type': 'application/json',
+        'x-csrf-check': '1',
+        'idempotency-key': `e2e-settlement-${crypto.randomUUID()}`,
+      },
+      body: JSON.stringify({ merchantId, amount: '10.00', asset: 'USDC' }),
+    });
+    assert.equal(settlementResponse.status, 201, 'gateway creates a settlement through settlement-engine');
+    const settlementBody = await settlementResponse.json() as { data?: { id?: string } };
+    assert.ok(settlementBody.data?.id, 'settlement response contains an ID');
+
+    const settlementExists = await waitUntil(async () =>
+      Boolean(await prisma.settlement.findUnique({ where: { id: settlementBody.data!.id! } })),
+    );
+    assert.ok(settlementExists, 'settlement-engine persists the settlement in PostgreSQL');
+    const queueContainsSettlement = await waitUntil(async () => {
+      const jobs = await queue.getJobs(['waiting', 'active', 'completed', 'failed', 'delayed']);
+      return jobs.some((job) => job.data.id === settlementBody.data!.id);
+    });
+    assert.ok(queueContainsSettlement, 'settlement-engine enqueues a BullMQ settlement job in Redis');
+
+    const healthResponse = await fetch(`${E2E_API_URL}/api/health/all`);
+    assert.ok([200, 503].includes(healthResponse.status), 'aggregated health returns a health status');
+    const health = await healthResponse.json() as { service?: string; services?: Record<string, { status?: string }> };
+    assert.equal(health.service, 'api-gateway');
+    for (const service of ['api-gateway', 'fx-engine', 'settlement-engine', 'indexer']) {
+      assert.ok(health.services?.[service]?.status, `health aggregation includes ${service}`);
+    }
+  } finally {
+    await queue.close();
+    await prisma.$disconnect();
+    await pool.end();
+    await redis.quit();
+  }
+});
+
 // ── Main Integration Test Suite ───────────────────────────────────────────────
 
-test('End-to-End Integration: Payment-to-Settlement Lifecycle', async (t) => {
+test('Legacy gateway lifecycle coverage with mock settlement client', {
+  skip: true,
+}, async (t) => {
   const { prisma, pool } = createTestPrismaClient();
   const redis = new Redis(REDIS_URL, { maxRetriesPerRequest: 3 });
 

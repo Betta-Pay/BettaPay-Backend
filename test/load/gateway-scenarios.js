@@ -9,11 +9,12 @@ const settlementLatency = new Trend('settlement_latency');
 
 // Configuration
 const BASE_URL = __ENV.GATEWAY_URL || 'http://localhost:3000';
-const MERCHANT_ID = __ENV.MERCHANT_ID || 'test-merchant';
+const MERCHANT_ID = __ENV.MERCHANT_ID || 'GCFDDJLNBB7YVSMGAMPV5W7NQCWB6BF6EBA7GHVXMAGYGRZ6VH7R5YRQ';
 const JWT_TOKEN = __ENV.JWT_TOKEN || '';
 
 const headers = {
   'Content-Type': 'application/json',
+  'x-csrf-check': '1',
   ...(JWT_TOKEN ? { Authorization: `Bearer ${JWT_TOKEN}` } : {}),
 };
 
@@ -72,8 +73,14 @@ function healthCheck() {
   const res = http.get(`${BASE_URL}/api/health`);
   check(res, {
     'health: status 200': (r) => r.status === 200,
-    'health: has data envelope': (r) => {
-      try { return 'data' in JSON.parse(r.body); } catch { return false; }
+    'health: reports gateway service': (r) => {
+      try { return JSON.parse(r.body).service === 'api-gateway'; } catch { return false; }
+    },
+    'health: reports healthy or degraded': (r) => {
+      try {
+        const status = JSON.parse(r.body).status;
+        return status === 'healthy' || status === 'degraded';
+      } catch { return false; }
     },
   }) || errorRate.add(1);
 }
@@ -131,7 +138,7 @@ function createPayment() {
 }
 
 function listSettlements() {
-  const res = http.get(`${BASE_URL}/api/settlements?limit=10&offset=0`, { headers });
+  const res = http.get(`${BASE_URL}/api/settlements?page=1&limit=10`, { headers });
   check(res, {
     'settlements: status 200': (r) => r.status === 200,
     'settlements: has data array': (r) => {
@@ -146,9 +153,8 @@ function listSettlements() {
 function createSettlement() {
   const payload = JSON.stringify({
     merchantId: MERCHANT_ID,
-    items: [
-      { amount: (Math.random() * 50).toFixed(2), asset: 'USDC' },
-    ],
+    amount: (Math.random() * 50 + 0.01).toFixed(2),
+    asset: 'USDC',
   });
 
   const start = Date.now();

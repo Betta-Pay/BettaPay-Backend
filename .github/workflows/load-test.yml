@@ -19,6 +19,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y k6
 
+      - name: Validate staging configuration
+        env:
+          GATEWAY_URL: ${{ secrets.STAGING_GATEWAY_URL }}
+          JWT_TOKEN: ${{ secrets.STAGING_JWT_TOKEN }}
+          MERCHANT_ID: ${{ secrets.STAGING_MERCHANT_ID }}
+        run: |
+          test -n "$GATEWAY_URL" || { echo "STAGING_GATEWAY_URL is required"; exit 1; }
+          test -n "$JWT_TOKEN" || { echo "STAGING_JWT_TOKEN is required"; exit 1; }
+          test -n "$MERCHANT_ID" || { echo "STAGING_MERCHANT_ID is required"; exit 1; }
+
       - name: Run load tests
         run: k6 run test/load/gateway-scenarios.js
         env:
