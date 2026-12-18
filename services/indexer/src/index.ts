@@ -947,7 +947,7 @@ export async function dispatchPendingWebhookDeliveries(
       try {
         const claimed = await store.updateMany({
           where: { id: delivery.id, status: "pending" },
-          data: { status: "processed", processedAt: new Date() },
+          data: { status: "delivered", processedAt: new Date() },
         });
         claimedCount = claimed.count;
       } catch (err) {
@@ -982,7 +982,7 @@ export async function dispatchPendingWebhookDeliveries(
       } catch (err) {
         await store
           .updateMany({
-            where: { id: delivery.id, status: "processed" },
+            where: { id: delivery.id, status: "delivered" },
             data: { status: "pending", processedAt: null },
           })
           .catch(() => {});
