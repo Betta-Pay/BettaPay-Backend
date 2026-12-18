@@ -1,6 +1,7 @@
 import test from 'tape';
 import sinon from 'sinon';
 import Redis from 'ioredis';
+import { Keypair } from '@stellar/stellar-sdk';
 import { buildApp } from './index.js';
 import { createMockPrisma } from './test-utils.js';
 import {
@@ -23,6 +24,8 @@ const ADDRESS = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
  */
 function fakeRedis(startAt = 1_700_000_000_000) {
   const entries = new Map<string, { value: string; expiresAt: number }>();
+  const sortedSets = new Map<string, Map<string, number>>();
+  const sortedSetExpiries = new Map<string, number>();
   let clock = startAt;
 
   function live(key: string) {
@@ -36,13 +39,24 @@ function fakeRedis(startAt = 1_700_000_000_000) {
   }
 
   const redis: WalletChallengeRedis & {
+    set: (key: string, value: string, mode: string, ttl: number, ...options: string[]) => Promise<unknown>;
     raw: typeof entries;
     now: () => number;
     advance: (ms: number) => void;
     ttlOf: (key: string) => number | null;
+    exists: (key: string) => Promise<number>;
+    ttl: (key: string) => Promise<number>;
+    incr: (key: string) => Promise<number>;
+    incrby: (key: string, delta: number) => Promise<number>;
+    zadd: (key: string, score: number, member: string) => Promise<number>;
+    zcard: (key: string) => Promise<number>;
+    zrange: (key: string, start: number, stop: number) => Promise<string[]>;
+    zrem: (key: string, ...members: string[]) => Promise<number>;
   } = {
-    async set(key, value, mode, ttlMs) {
-      if (mode !== 'PX') throw new Error(`unexpected mode ${mode}`);
+    async set(key, value, mode: string, ttl: number, ...options: string[]) {
+      if (mode !== 'PX' && mode !== 'EX') throw new Error(`unexpected mode ${mode}`);
+      if (options.includes('NX') && live(key)) return null;
+      const ttlMs = mode === 'PX' ? ttl : ttl * 1000;
       entries.set(key, { value, expiresAt: clock + ttlMs });
       return 'OK';
     },
@@ -66,7 +80,66 @@ function fakeRedis(startAt = 1_700_000_000_000) {
     },
     async del(key) {
       entries.delete(key);
+      sortedSets.delete(key);
+      sortedSetExpiries.delete(key);
       return 1;
+    },
+    async exists(key) {
+      return live(key) || (sortedSets.has(key) && clock < (sortedSetExpiries.get(key) ?? Infinity)) ? 1 : 0;
+    },
+    async ttl(key) {
+      const entry = live(key);
+      if (entry) return Math.max(0, Math.ceil((entry.expiresAt - clock) / 1000));
+      const sortedSet = sortedSets.get(key);
+      if (sortedSet && clock < (sortedSetExpiries.get(key) ?? Infinity)) {
+        const expiry = sortedSetExpiries.get(key);
+        return expiry === undefined ? -1 : Math.max(0, Math.ceil((expiry - clock) / 1000));
+      }
+      return -2;
+    },
+    async expire(key, seconds) {
+      const expiresAt = clock + seconds * 1000;
+      const entry = live(key);
+      if (entry) entry.expiresAt = expiresAt;
+      else if (sortedSets.has(key)) sortedSetExpiries.set(key, expiresAt);
+      else return 0;
+      return 1;
+    },
+    async incr(key) {
+      return redis.incrby(key, 1);
+    },
+    async incrby(key, delta) {
+      const current = Number(live(key)?.value ?? '0');
+      const entry = live(key);
+      entries.set(key, {
+        value: String(current + delta),
+        expiresAt: entry?.expiresAt ?? Number.POSITIVE_INFINITY,
+      });
+      return current + delta;
+    },
+    async zadd(key, score, member) {
+      const set = sortedSets.get(key) ?? new Map<string, number>();
+      set.set(member, Number(score));
+      sortedSets.set(key, set);
+      return 1;
+    },
+    async zcard(key) {
+      return sortedSets.get(key)?.size ?? 0;
+    },
+    async zrange(key, start, stop) {
+      const members = [...(sortedSets.get(key) ?? new Map())]
+        .sort((left, right) => left[1] - right[1])
+        .map(([member]) => member);
+      const from = start < 0 ? Math.max(0, members.length + start) : start;
+      const to = stop < 0 ? members.length + stop + 1 : stop + 1;
+      return members.slice(from, to);
+    },
+    async zrem(key, ...members) {
+      const set = sortedSets.get(key);
+      if (!set) return 0;
+      let removed = 0;
+      for (const member of members) removed += set.delete(member) ? 1 : 0;
+      return removed;
     },
     raw: entries,
     now: () => clock,
@@ -263,7 +336,7 @@ test('Redis failures surface to the caller', async (t) => {
 function stubRedis(redis: ReturnType<typeof fakeRedis>) {
   const stubs = [
     sinon.stub(Redis.prototype, 'set').callsFake((...args: any[]) =>
-      redis.set(args[0], args[1], args[2], args[3]) as any,
+      (redis.set as any)(...args) as any,
     ),
     sinon.stub(Redis.prototype, 'eval').callsFake((...args: any[]) =>
       (redis.eval as any)(args[0], args[1], ...args.slice(2)) as any,
@@ -279,14 +352,15 @@ function stubRedis(redis: ReturnType<typeof fakeRedis>) {
       }
       return Promise.resolve(entry.value);
     }),
-    sinon.stub(Redis.prototype, 'incr').callsFake((key: any) => {
-      const entry = (redis as any).raw?.get(key);
-      const current = entry ? parseInt(entry.value, 10) : 0;
-      const next = current + 1;
-      (redis as any).raw.set(key, { value: String(next), expiresAt: (redis as any).now() + 900_000 });
-      return Promise.resolve(next);
-    }),
-    sinon.stub(Redis.prototype, 'expire').callsFake(() => Promise.resolve(1)),
+    sinon.stub(Redis.prototype, 'exists').callsFake((key: any) => redis.exists(key) as any),
+    sinon.stub(Redis.prototype, 'ttl').callsFake((key: any) => redis.ttl(key) as any),
+    sinon.stub(Redis.prototype, 'zadd').callsFake((key: any, score: any, member: any) => redis.zadd(key, score, member) as any),
+    sinon.stub(Redis.prototype, 'zcard').callsFake((key: any) => redis.zcard(key) as any),
+    sinon.stub(Redis.prototype, 'zrange').callsFake((key: any, start: any, stop: any) => redis.zrange(key, start, stop) as any),
+    sinon.stub(Redis.prototype, 'zrem').callsFake((key: any, ...members: any[]) => redis.zrem(key, ...members) as any),
+    sinon.stub(Redis.prototype, 'incr').callsFake((key: any) => redis.incr(key) as any),
+    sinon.stub(Redis.prototype, 'incrby').callsFake((key: any, delta: any) => redis.incrby(key, delta) as any),
+    sinon.stub(Redis.prototype, 'expire').callsFake((key: any, seconds: any) => redis.expire(key, seconds) as any),
   ];
   return () => stubs.forEach((s) => s.restore());
 }
@@ -294,9 +368,10 @@ function stubRedis(redis: ReturnType<typeof fakeRedis>) {
 async function withApp(
   redis: ReturnType<typeof fakeRedis>,
   fn: (app: ReturnType<typeof buildApp>) => Promise<void>,
+  merchants: any[] = [],
 ) {
   const restore = stubRedis(redis);
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = buildApp({ prisma: createMockPrisma({ merchants }) as any, logger: false });
   try {
     await app.ready();
     await fn(app);
@@ -306,20 +381,26 @@ async function withApp(
   }
 }
 
-const challengeRequest = (app: any) =>
+const challengeRequest = (app: any, address = ADDRESS) =>
   app.inject({
     method: 'POST',
     url: '/api/auth/challenge',
     headers: { 'x-csrf-check': '1' },
-    payload: { address: ADDRESS },
+    payload: { address },
   });
 
-const verifyRequest = (app: any, signature = 'aa'.repeat(64)) =>
+const verifyRequest = (
+  app: any,
+  signature = 'aa'.repeat(64),
+  address = ADDRESS,
+  url = '/api/auth/verify',
+  nonce?: string,
+) =>
   app.inject({
     method: 'POST',
-    url: '/api/auth/verify',
+    url,
     headers: { 'x-csrf-check': '1' },
-    payload: { address: ADDRESS, signature },
+    payload: { address, signature, ...(nonce ? { nonce } : {}) },
   });
 
 test('POST /api/auth/challenge persists the challenge with a TTL', async (t) => {
@@ -368,11 +449,11 @@ test('POST /api/auth/verify rejects a challenge Redis has already reaped', async
     redis.advance(WALLET_CHALLENGE_TTL_MS);
 
     const res = await verifyRequest(app);
-    t.equal(res.statusCode, 400, 'a reaped challenge is refused');
+    t.equal(res.statusCode, 409, 'a reaped challenge is refused consistently');
     t.equal(
       JSON.parse(res.body).error.message,
-      'Challenge not found or expired',
-      'the caller is told no challenge is outstanding',
+      'Wallet challenge already used',
+      'both verification endpoints use the same missing-challenge response',
     );
   });
   t.end();
@@ -392,10 +473,10 @@ test('POST /api/auth/verify consumes the challenge even when the signature is wr
     );
 
     const second = await verifyRequest(app);
-    t.equal(second.statusCode, 400, 'the challenge cannot be retried');
+    t.equal(second.statusCode, 409, 'the challenge cannot be retried');
     t.equal(
       JSON.parse(second.body).error.message,
-      'Challenge not found or expired',
+      'Wallet challenge already used',
       'a second signature guess has nothing to guess against',
     );
   });
@@ -406,8 +487,92 @@ test('POST /api/auth/verify without an outstanding challenge is refused', async 
   const redis = fakeRedis();
   await withApp(redis, async (app) => {
     const res = await verifyRequest(app);
-    t.equal(res.statusCode, 400, 'nothing to verify against');
+    t.equal(res.statusCode, 409, 'nothing to verify against');
   });
+  t.end();
+});
+
+test('both wallet verification routes share signature decoding, nonce use, provisioning and token issuance', async (t) => {
+  const redis = fakeRedis();
+  await withApp(redis, async (app) => {
+    for (const [url, encoding] of [
+      ['/api/auth/verify', 'hex'],
+      ['/api/auth/wallet/verify', 'base64'],
+    ] as const) {
+      const keypair = Keypair.random();
+      const address = keypair.publicKey();
+      await challengeRequest(app, address);
+      const challenge = JSON.parse(redis.raw.get(walletChallengeKey(address))!.value);
+      const signatureBytes = keypair.sign(Buffer.from(challenge.challenge, 'utf8'));
+      const signature = signatureBytes.toString(encoding);
+      const result = await verifyRequest(app, signature, address, url, challenge.nonce);
+      const body = JSON.parse(result.body);
+      const tokenPayload = app.jwt.verify(body.token) as { merchantId?: string };
+
+      t.equal(result.statusCode, 200, `${url} accepts a ${encoding} signature`);
+      t.ok(body.token, `${url} returns a merchant token`);
+      t.equal(body.address, address, `${url} returns the verified address`);
+      t.equal(tokenPayload.merchantId, address, `${url} provisions and authenticates a new wallet`);
+    }
+
+    const sessionEntries = [...redis.raw.entries()].filter(([key]) => key.startsWith('session:'));
+    t.equal(sessionEntries.length, 2, 'each successful verification registers a session');
+    t.ok(sessionEntries.every(([, entry]) => entry.expiresAt > redis.now()), 'session records have finite expiry');
+  });
+  t.end();
+});
+
+test('authenticate rejects JWTs missing jti or merchantId', async (t) => {
+  const redis = fakeRedis();
+  await withApp(redis, async (app) => {
+    const malformedPayloads = [
+      { merchantId: ADDRESS },
+      { jti: 'missing-merchant' },
+    ];
+    for (const payload of malformedPayloads) {
+      const token = app.jwt.sign(payload);
+      const result = await app.inject({
+        method: 'POST',
+        url: '/api/auth/logout',
+        headers: { authorization: `Bearer ${token}`, 'x-csrf-check': '1' },
+      });
+      t.equal(result.statusCode, 401, 'malformed JWT claims are rejected');
+    }
+  });
+  t.end();
+});
+
+test('authenticate rejects suspended and soft-deleted merchants immediately', async (t) => {
+  for (const merchant of [
+    { status: 'suspended', deletedAt: null },
+    { status: 'active', deletedAt: new Date('2026-01-01T00:00:00.000Z') },
+  ]) {
+    const redis = fakeRedis();
+    const address = Keypair.random().publicKey();
+    await withApp(redis, async (app) => {
+      const jti = `session-${address}`;
+      await (redis.set as any)(`session:${jti}`, JSON.stringify({
+        merchantId: address,
+        deviceInfo: 'test',
+        createdAt: new Date().toISOString(),
+        lastUsedAt: new Date().toISOString(),
+      }), 'EX', 3600);
+      await redis.zadd(`sessions:${address}`, Date.now(), jti);
+
+      const token = app.jwt.sign({ merchantId: address, ownerId: address, jti });
+      const result = await app.inject({
+        method: 'POST',
+        url: '/api/auth/logout',
+        headers: { authorization: `Bearer ${token}`, 'x-csrf-check': '1' },
+      });
+      t.equal(result.statusCode, 403, `${merchant.status} or deleted merchant is denied`);
+    }, [{
+      id: address,
+      ownerId: address,
+      settings: {},
+      ...merchant,
+    }]);
+  }
   t.end();
 });
 

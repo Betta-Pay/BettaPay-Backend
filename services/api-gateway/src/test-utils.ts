@@ -194,10 +194,8 @@ export function createMockPrisma(initialData: MockData = {}) {
     findFirst: async ({ where, select }: { where: any; select?: any }) => {
       const merchant = store.merchants.find((m) => {
           if (where.id && m.id !== where.id) return false;
-          if (where.ownerId && m.ownerId !== where.ownerId) return false;
-          if (where.OR && !where.OR.some((condition: any) =>
-            (condition.id && m.id === condition.id) ||
-            (condition.ownerId && m.ownerId === condition.ownerId)
+          if (where.OR && !where.OR.some((condition: Record<string, unknown>) =>
+            Object.entries(condition).every(([key, value]) => m[key] === value),
           )) return false;
           if (where.deletedAt === null && m.deletedAt !== null && m.deletedAt !== undefined) return false;
           return true;
@@ -222,6 +220,25 @@ export function createMockPrisma(initialData: MockData = {}) {
         status: 'active',
         settings: {},
         ...data,
+      };
+      store.merchants.push(created);
+      return created;
+    },
+    upsert: async ({ where, update, create }: { where: { id: string }; update: any; create: any }) => {
+      const existing = store.merchants.find((m) => m.id === where.id);
+      if (existing) {
+        const updated = { ...existing, ...update };
+        store.merchants[store.merchants.indexOf(existing)] = updated;
+        return updated;
+      }
+      const created = {
+        id: create.id || 'm_' + Math.random().toString(36).substring(2, 9),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        deletedAt: null,
+        status: 'active',
+        settings: {},
+        ...create,
       };
       store.merchants.push(created);
       return created;
