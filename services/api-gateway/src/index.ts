@@ -1302,15 +1302,10 @@ export function buildApp(opts: AppOptions = {}) {
   fastify.decorate(
     "authenticate",
     async function (request: FastifyRequest, reply: FastifyReply) {
+      let payload: MerchantJwtPayload;
       try {
         await request.jwtVerify();
-        const payload = request.user as MerchantJwtPayload;
-        if (payload.jti && (await isJtiRevoked(payload.jti))) {
-          markAuthRejected(request);
-          return reply
-            .code(401)
-            .send(createErrorResponse(ErrorCodes.UNAUTHORIZED, "Unauthorized"));
-        }
+        payload = request.user as MerchantJwtPayload;
       } catch (err) {
         request.log.error(err);
         markAuthRejected(request);
@@ -1319,17 +1314,62 @@ export function buildApp(opts: AppOptions = {}) {
           .send(createErrorResponse(ErrorCodes.UNAUTHORIZED, "Unauthorized"));
       }
 
-      const jti = (request.user as any)?.jti;
-      const merchantId = (request.user as any)?.merchantId;
-      if (!jti || !merchantId) {
-        return;
+      if (!payload.jti || !payload.merchantId || !payload.exp) {
+        markAuthRejected(request);
+        return reply
+          .code(401)
+          .send(createErrorResponse(ErrorCodes.UNAUTHORIZED, "Unauthorized"));
       }
 
       try {
-        const ok = await updateSessionLastUsed(jti, merchantId);
+        if (await isJtiRevoked(payload.jti)) {
+          markAuthRejected(request);
+          return reply
+            .code(401)
+            .send(createErrorResponse(ErrorCodes.UNAUTHORIZED, "Unauthorized"));
+        }
+
+        const merchant = await getCachedMerchant(
+          payload.merchantId,
+          merchantCache,
+          (id) => prisma.merchant.findUnique({ where: { id } }),
+        );
+        if (
+          !merchant ||
+          merchant.deletedAt !== null ||
+          merchant.status === "suspended"
+        ) {
+          markAuthRejected(request);
+          return reply
+            .code(403)
+            .send(
+              createErrorResponse(
+                merchant?.status === "suspended"
+                  ? ErrorCodes.MERCHANT_SUSPENDED
+                  : ErrorCodes.FORBIDDEN,
+                merchant?.status === "suspended"
+                  ? "Merchant is suspended"
+                  : "Merchant is unavailable",
+              ),
+            );
+        }
+
+        const remainingLifetime = payload.exp - Math.floor(Date.now() / 1000);
+        if (remainingLifetime <= 0) {
+          markAuthRejected(request);
+          return reply
+            .code(401)
+            .send(createErrorResponse(ErrorCodes.UNAUTHORIZED, "Unauthorized"));
+        }
+
+        const ok = await updateSessionLastUsed(
+          payload.jti,
+          payload.merchantId,
+          remainingLifetime,
+        );
         if (!ok) {
           request.log.warn(
-            { jti, merchantId },
+            { jti: payload.jti, merchantId: payload.merchantId },
             "[Auth] JWT session missing or revoked",
           );
           markAuthRejected(request);
@@ -1339,7 +1379,7 @@ export function buildApp(opts: AppOptions = {}) {
         }
       } catch (err: any) {
         request.log.error(
-          { err, jti, merchantId },
+          { err, jti: payload.jti, merchantId: payload.merchantId },
           "[Auth] Session validation failed",
         );
         return reply
@@ -1669,8 +1709,16 @@ export function buildApp(opts: AppOptions = {}) {
     merchantId: string,
     ownerId: string,
   ): Promise<string> {
-    const jti = await createAuthSession(merchantId, "unknown");
-    return fastify.jwt.sign({ merchantId, ownerId, jti });
+    const jti = crypto.randomBytes(16).toString("hex");
+    const token = fastify.jwt.sign({ merchantId, ownerId, jti });
+    const payload = fastify.jwt.decode(token) as { exp?: number } | null;
+    const ttlSeconds = Math.max(
+      1,
+      (payload?.exp ?? Math.floor(Date.now() / 1000) + 1) -
+        Math.floor(Date.now() / 1000),
+    );
+    await createAuthSession(merchantId, "unknown", jti, ttlSeconds);
+    return token;
   }
 
   const GOOGLE_AUTH_GRACE_PERIOD_MS = 30_000;
@@ -1690,23 +1738,50 @@ export function buildApp(opts: AppOptions = {}) {
     };
   }
 
-  async function updateSessionLastUsed(jti: string, merchantId: string) {
+  async function updateSessionIndexTtl(
+    indexKey: string,
+    ttlSeconds: number,
+  ): Promise<void> {
+    const currentTtl = await redis.ttl(indexKey);
+    if (currentTtl < ttlSeconds) {
+      await redis.expire(indexKey, ttlSeconds);
+    }
+  }
+
+  async function updateSessionLastUsed(
+    jti: string,
+    merchantId: string,
+    ttlSeconds: number,
+  ) {
     const session = await getSessionMetadata(jti);
     if (!session || session.merchantId !== merchantId) return false;
     session.lastUsedAt = new Date().toISOString();
     await Promise.all([
-      redis.set(`${SESSION_KEY_PREFIX}${jti}`, JSON.stringify(session)),
+      redis.set(
+        `${SESSION_KEY_PREFIX}${jti}`,
+        JSON.stringify(session),
+        "EX",
+        ttlSeconds,
+      ),
       redis.zadd(
         `${SESSION_INDEX_PREFIX}${merchantId}`,
         Date.parse(session.lastUsedAt),
         jti,
       ),
+      updateSessionIndexTtl(
+        `${SESSION_INDEX_PREFIX}${merchantId}`,
+        ttlSeconds,
+      ),
     ]);
     return true;
   }
 
-  async function createAuthSession(merchantId: string, deviceInfo: string) {
-    const jti = crypto.randomBytes(16).toString("hex");
+  async function createAuthSession(
+    merchantId: string,
+    deviceInfo: string,
+    jti: string,
+    ttlSeconds: number,
+  ): Promise<void> {
     const session = {
       merchantId,
       deviceInfo,
@@ -1715,8 +1790,14 @@ export function buildApp(opts: AppOptions = {}) {
     };
     const indexKey = `${SESSION_INDEX_PREFIX}${merchantId}`;
 
-    await redis.set(`${SESSION_KEY_PREFIX}${jti}`, JSON.stringify(session));
+    await redis.set(
+      `${SESSION_KEY_PREFIX}${jti}`,
+      JSON.stringify(session),
+      "EX",
+      ttlSeconds,
+    );
     await redis.zadd(indexKey, Date.parse(session.lastUsedAt), jti);
+    await updateSessionIndexTtl(indexKey, ttlSeconds);
 
     const totalSessions = await redis.zcard(indexKey);
     if (totalSessions > SESSION_LIMIT_PER_MERCHANT) {
@@ -1843,119 +1924,180 @@ export function buildApp(opts: AppOptions = {}) {
     ttlMs: WALLET_CHALLENGE_TTL_MS,
   });
 
-fastify.post<{ Body: z.infer<typeof WalletVerifyBody> }>('/api/auth/wallet/verify', {
-  preHandler: [enforceAuthIpReputation],
-  config: { rateLimit: { max: 30, timeWindow: '1 minute' } }
-}, async (request, reply) => {
-  let d: z.infer<typeof WalletVerifyBody>;
-  try {
-    d = WalletVerifyBody.parse(request.body);
-  } catch (err) {
-    await recordAuthIpFailure(request);
-    throw err;
-  }
-
-  // ── Lockout backoff check (#902) ──────────────────────────────────────────
-  if (await walletChallenges.isLockedOut(d.address)) {
-    reply.header("Retry-After", "900");
-    return reply
-      .code(429)
-      .send(
-        createErrorResponse(
-          ErrorCodes.WALLET_AUTH_LOCKOUT,
-          "Too many failed wallet authentication attempts. Address is temporarily locked out.",
-        ),
-      );
-  }
-
-  // Atomically claim the server-issued challenge for this address. This is the
-  // replay control: a captured, already-verified signed challenge finds
-  // nothing here on a second attempt (#469).
-  let consumed;
-  try {
-    consumed = await walletChallenges.consume(d.address);
-  } catch (err) {
-    request.log.error({ err }, 'Failed to read wallet challenge from Redis');
-    return reply
-      .code(503)
-      .send(
-        createErrorResponse(
-          ErrorCodes.INTERNAL_ERROR,
-          'Authentication service unavailable',
-        ),
-      );
-  }
-
-  if (consumed.status === "not_found") {
-    await recordAuthIpFailure(request);
-    await walletChallenges.recordFailure(d.address);
-    return reply
-      .code(409)
-      .send(
-        createErrorResponse('CHALLENGE_REUSED', 'Wallet challenge already used', undefined, request.id),
-      );
-  }
-
-  if (consumed.status === "expired") {
-    await recordAuthIpFailure(request);
-    await walletChallenges.recordFailure(d.address);
-    return reply
-      .code(400)
-      .send(createErrorResponse("CHALLENGE_EXPIRED", 'Challenge expired'));
-  }
-
-  const stored = consumed.challenge;
-
-  if (stored.address !== d.address) {
-    await recordAuthIpFailure(request);
-    await walletChallenges.recordFailure(d.address);
-    return reply
-      .code(400)
-      .send(
-        createErrorResponse('CHALLENGE_MISMATCH', 'Wallet challenge mismatch', undefined, request.id),
-      );
-  }
-
-  // If the client echoed a challenge, it must be the one we issued.
-  if (d.challenge && d.challenge !== stored.challenge) {
-    await recordAuthIpFailure(request);
-    await walletChallenges.recordFailure(d.address);
-    return reply
-      .code(409)
-      .send(createErrorResponse(ErrorCodes.INVALID_REQUEST, 'Challenge does not match the one issued'));
-  }
-
-  // Verify against the *stored* challenge string, never the client-supplied one.
-  if (!verifyWalletSignature(d.address, stored.challenge, d.signature)) {
-    await recordAuthIpFailure(request);
-    await walletChallenges.recordFailure(d.address);
-    markAuthRejected(request);
-    return reply.code(401).send(createErrorResponse(ErrorCodes.UNAUTHORIZED, 'Invalid wallet signature'));
-  }
-
-  // Reset lockout failure count on successful authentication (#902)
-  await walletChallenges.resetFailures(d.address);
-
-  // Defence in depth: also burn the raw nonce (challenge consume already made
-  // replay impossible, but a used-nonce record survives a challenge-store flush).
-  await markNonceUsed(stored.nonce).catch(() => {});
-
-  await recordAuthIpSuccess(request);
-
-  const merchant = await prisma.merchant.findFirst({
-    where: {
-      deletedAt: null,
-      OR: [{ id: d.address }, { ownerId: d.address }],
-    },
+  const WalletVerificationBody = z.object({
+    address: WalletVerifyBody.shape.address,
+    signature: WalletVerifyBody.shape.signature,
+    nonce: WalletVerifyBody.shape.nonce.optional(),
+    challenge: WalletVerifyBody.shape.challenge,
+    message: WalletVerifyBody.shape.message,
   });
 
-  const response: Record<string, unknown> = { success: true, address: d.address };
-  if (merchant) {
-    response.token = await signMerchantJwt(merchant.id, merchant.ownerId);
+  async function handleWalletVerification(
+    d: z.infer<typeof WalletVerificationBody>,
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ) {
+    try {
+      if (await walletChallenges.isLockedOut(d.address)) {
+        return reply
+          .header("Retry-After", "900")
+          .code(429)
+          .send(
+            createErrorResponse(
+              ErrorCodes.WALLET_AUTH_LOCKOUT,
+              "Too many failed wallet authentication attempts. Address is temporarily locked out.",
+            ),
+          );
+      }
+    } catch (err) {
+      request.log.error({ err, address: d.address }, "Unable to check wallet lockout");
+      return reply
+        .code(503)
+        .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Authentication service unavailable"));
+    }
+
+    const recordFailure = async (rejectedSignature = false) => {
+      await recordAuthIpFailure(request);
+      await walletChallenges.recordFailure(d.address);
+      if (rejectedSignature) markAuthRejected(request);
+    };
+
+    let consumed;
+    try {
+      consumed = await walletChallenges.consume(d.address);
+    } catch (err) {
+      request.log.error({ err, address: d.address }, "Unable to consume wallet challenge");
+      return reply
+        .code(503)
+        .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Authentication service unavailable"));
+    }
+
+    if (consumed.status === "not_found") {
+      await recordFailure();
+      return reply
+        .code(409)
+        .send(createErrorResponse("CHALLENGE_REUSED", "Wallet challenge already used", undefined, request.id));
+    }
+    if (consumed.status === "expired") {
+      await recordFailure();
+      return reply
+        .code(400)
+        .send(createErrorResponse("CHALLENGE_EXPIRED", "Challenge expired"));
+    }
+
+    const stored = consumed.challenge;
+    if (
+      stored.address !== d.address ||
+      (d.nonce !== undefined && d.nonce !== stored.nonce)
+    ) {
+      await recordFailure();
+      return reply
+        .code(400)
+        .send(createErrorResponse("CHALLENGE_MISMATCH", "Wallet challenge mismatch", undefined, request.id));
+    }
+    if (
+      (d.challenge !== undefined && d.challenge !== stored.challenge) ||
+      (d.message !== undefined && d.message !== stored.challenge)
+    ) {
+      await recordFailure();
+      return reply
+        .code(409)
+        .send(createErrorResponse(ErrorCodes.INVALID_REQUEST, "Challenge does not match the one issued"));
+    }
+    if (!verifyWalletSignature(d.address, stored.challenge, d.signature)) {
+      await recordFailure(true);
+      return reply
+        .code(401)
+        .send(createErrorResponse(ErrorCodes.UNAUTHORIZED, "Invalid wallet signature"));
+    }
+
+    let nonceMarked: boolean;
+    try {
+      nonceMarked = await markNonceUsed(stored.nonce);
+    } catch (err) {
+      request.log.error({ err, address: d.address }, "Unable to record wallet nonce");
+      return reply
+        .code(503)
+        .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Authentication service unavailable"));
+    }
+    if (!nonceMarked) {
+      await recordFailure();
+      return reply
+        .code(409)
+        .send(createErrorResponse("CHALLENGE_REUSED", "Wallet challenge already used", undefined, request.id));
+    }
+
+    await walletChallenges.resetFailures(d.address);
+
+    let merchant: Merchant | null;
+    try {
+      merchant = await prisma.merchant.findFirst({
+        where: { OR: [{ id: d.address }, { ownerId: d.address }] },
+      });
+      if (!merchant) {
+        try {
+          merchant = await prisma.merchant.upsert({
+            where: { id: d.address },
+            update: {},
+            create: {
+              id: d.address,
+              name: `Merchant ${d.address.substring(0, 6)}`,
+              ownerId: `owner-${d.address.substring(0, 6)}`,
+              settings: {},
+            },
+          });
+        } catch (err: any) {
+          if (err.code !== "P2002") throw err;
+          merchant = await prisma.merchant.findUnique({ where: { id: d.address } });
+        }
+      }
+    } catch (err) {
+      request.log.error({ err, address: d.address }, "Unable to provision wallet merchant");
+      return reply
+        .code(503)
+        .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Authentication service unavailable"));
+    }
+
+    if (!merchant || merchant.deletedAt !== null || merchant.status === "suspended") {
+      return reply
+        .code(403)
+        .send(
+          createErrorResponse(
+            merchant?.status === "suspended"
+              ? ErrorCodes.MERCHANT_SUSPENDED
+              : ErrorCodes.FORBIDDEN,
+            merchant?.status === "suspended"
+              ? "Merchant is suspended"
+              : "Merchant is unavailable",
+          ),
+        );
+    }
+
+    try {
+      const token = await signMerchantJwt(merchant.id, merchant.ownerId);
+      await recordAuthIpSuccess(request);
+      return reply.send({ success: true, address: d.address, token });
+    } catch (err) {
+      request.log.error({ err, merchantId: merchant.id }, "Unable to create wallet auth session");
+      return reply
+        .code(503)
+        .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Authentication service unavailable"));
+    }
   }
 
-  return reply.send(response);
-});
+  fastify.post('/api/auth/wallet/verify', {
+    preHandler: [enforceAuthIpReputation],
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
+    let data: z.infer<typeof WalletVerificationBody>;
+    try {
+      data = WalletVerificationBody.parse(request.body);
+    } catch (err) {
+      await recordAuthIpFailure(request);
+      throw err;
+    }
+    return handleWalletVerification(data, request, reply);
+  });
 
 fastify.get('/api/admin/auth/ip-score', {
   preValidation: env.ADMIN_API_KEY
@@ -2011,160 +2153,21 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
-  interface WalletVerifyRouteBody {
-    address?: unknown;
-    signature?: unknown;
-  }
-
-  const LegacyWalletVerifyBody = z.object({
-    address: z.string().min(1, "address is required"),
-    signature: z.string().min(1, "signature is required"),
-  });
-
-  fastify.post<{ Body: WalletVerifyRouteBody }>(
+  fastify.post(
     "/api/auth/verify",
+    {
+      preHandler: [enforceAuthIpReputation],
+      config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    },
     async (request, reply) => {
-      const d = LegacyWalletVerifyBody.parse(request.body);
-
-      // ── Check lockout backoff (#902) ──────────────────────────────────────────
+      let data: z.infer<typeof WalletVerificationBody>;
       try {
-        if (await walletChallenges.isLockedOut(d.address)) {
-          reply.header("Retry-After", "900");
-          return reply
-            .code(429)
-            .send(
-              createErrorResponse(
-                ErrorCodes.WALLET_AUTH_LOCKOUT,
-                "Too many failed wallet authentication attempts. Address is temporarily locked out.",
-              ),
-            );
-        }
+        data = WalletVerificationBody.parse(request.body);
       } catch (err) {
-        request.log.error(
-          { err, address: d.address },
-          "[Auth] Unable to check wallet lockout",
-        );
-        return reply
-          .code(503)
-          .send(
-            createErrorResponse(
-              ErrorCodes.INTERNAL_ERROR,
-              "Authentication service unavailable",
-            ),
-          );
+        await recordAuthIpFailure(request);
+        throw err;
       }
-
-      // Consuming is atomic: the challenge is gone whatever happens next, so
-      // it is single-use and a signature cannot be guessed at repeatedly
-      // against one outstanding challenge (#554).
-      let consumed;
-      try {
-        consumed = await walletChallenges.consume(d.address);
-      } catch (err) {
-        request.log.error(
-          { err, address: d.address },
-          "[Auth] Unable to read wallet challenge",
-        );
-        return reply
-          .code(503)
-          .send(
-            createErrorResponse(
-              ErrorCodes.INTERNAL_ERROR,
-              "Authentication service unavailable",
-            ),
-          );
-      }
-
-      if (consumed.status === "not_found") {
-        await walletChallenges.recordFailure(d.address);
-        return reply
-          .code(400)
-          .send(
-            createErrorResponse(
-              ErrorCodes.INVALID_REQUEST,
-              "Challenge not found or expired",
-            ),
-          );
-      }
-
-      if (consumed.status === "expired") {
-        await walletChallenges.recordFailure(d.address);
-        return reply
-          .code(400)
-          .send(
-            createErrorResponse(
-              ErrorCodes.INVALID_REQUEST,
-              "Challenge expired",
-            ),
-          );
-      }
-
-      const challengeInfo = consumed.challenge;
-
-      try {
-        const keypair = Keypair.fromPublicKey(d.address);
-        const isValid = keypair.verify(
-          Buffer.from(challengeInfo.challenge),
-          Buffer.from(d.signature, "hex"),
-        );
-        if (!isValid) {
-          await walletChallenges.recordFailure(d.address);
-          return reply
-            .code(401)
-            .send(
-              createErrorResponse(ErrorCodes.UNAUTHORIZED, "Invalid signature"),
-            );
-        }
-      } catch (err) {
-        await walletChallenges.recordFailure(d.address);
-        return reply
-          .code(401)
-          .send(
-            createErrorResponse(ErrorCodes.UNAUTHORIZED, "Invalid signature"),
-          );
-      }
-
-      // Reset lockout failure count on successful authentication (#902)
-      await walletChallenges.resetFailures(d.address);
-
-      let merchant;
-      try {
-        merchant = await prisma.merchant.upsert({
-          where: { id: d.address },
-          update: {},
-          create: {
-            id: d.address,
-            name: `Merchant ${d.address.substring(0, 6)}`,
-            ownerId: `owner-${d.address.substring(0, 6)}`,
-            settings: {},
-          },
-        });
-      } catch (err: any) {
-        if (err.code === "P2002") {
-          merchant = await prisma.merchant.findUnique({
-            where: { id: d.address },
-          });
-        } else {
-          throw err;
-        }
-      }
-
-      if (!merchant) {
-        return reply
-          .code(500)
-          .send(
-            createErrorResponse(
-              ErrorCodes.INTERNAL_ERROR,
-              "Failed to upsert merchant",
-            ),
-          );
-      }
-
-      const token = fastify.jwt.sign({
-        merchantId: merchant.id,
-        ownerId: merchant.ownerId,
-      });
-      return reply.send({ token });
+      return handleWalletVerification(data, request, reply);
     },
   );
 
