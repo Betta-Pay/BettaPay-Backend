@@ -23,7 +23,12 @@ test('includeEvents=true enriches the payment with indexer events', async (t) =>
   });
 
   const { app } = await createTestApp({ indexerClient: indexer }, { payments: [PAYMENT] });
-  const res = await app.inject({ method: 'GET', url: '/api/payments/pay_1?includeEvents=true' });
+  const token = generateTestJwt(app, { merchantId: 'merchant_1', ownerId: 'owner_1' });
+  const res = await app.inject({
+    method: 'GET',
+    url: '/api/payments/pay_1?includeEvents=true',
+    headers: { authorization: `Bearer ${token}` },
+  });
   const body = JSON.parse(res.body);
 
   t.equal(res.statusCode, 200, 'returns 200');
@@ -42,7 +47,12 @@ test('indexer unavailability degrades to payment data with events: null', async 
   });
 
   const { app } = await createTestApp({ indexerClient: indexer }, { payments: [PAYMENT] });
-  const res = await app.inject({ method: 'GET', url: '/api/payments/pay_1?includeEvents=true' });
+  const token = generateTestJwt(app, { merchantId: 'merchant_1', ownerId: 'owner_1' });
+  const res = await app.inject({
+    method: 'GET',
+    url: '/api/payments/pay_1?includeEvents=true',
+    headers: { authorization: `Bearer ${token}` },
+  });
   const body = JSON.parse(res.body);
 
   t.equal(res.statusCode, 200, 'still returns 200 despite indexer being down');
@@ -62,7 +72,12 @@ test('without includeEvents the indexer is not queried', async (t) => {
   });
 
   const { app } = await createTestApp({ indexerClient: indexer }, { payments: [PAYMENT] });
-  const res = await app.inject({ method: 'GET', url: '/api/payments/pay_1' });
+  const token = generateTestJwt(app, { merchantId: 'merchant_1', ownerId: 'owner_1' });
+  const res = await app.inject({
+    method: 'GET',
+    url: '/api/payments/pay_1',
+    headers: { authorization: `Bearer ${token}` },
+  });
   const body = JSON.parse(res.body);
 
   t.equal(res.statusCode, 200, 'returns 200');
@@ -75,8 +90,37 @@ test('without includeEvents the indexer is not queried', async (t) => {
 test('a missing payment returns 404 regardless of includeEvents', async (t) => {
   const indexer = createMockIndexerClient();
   const { app } = await createTestApp({ indexerClient: indexer }, { payments: [] });
-  const res = await app.inject({ method: 'GET', url: '/api/payments/nope?includeEvents=true' });
-  t.equal(res.statusCode, 404, 'returns 404 Not Found');
+  const unauthenticated = await app.inject({ method: 'GET', url: '/api/payments/nope?includeEvents=true' });
+  const token = generateTestJwt(app, { merchantId: 'merchant_1', ownerId: 'owner_1' });
+  const missing = await app.inject({
+    method: 'GET',
+    url: '/api/payments/nope?includeEvents=true',
+    headers: { authorization: `Bearer ${token}` },
+  });
+  t.equal(unauthenticated.statusCode, 401, 'unauthenticated request is rejected');
+  t.equal(missing.statusCode, 404, 'authenticated request for missing payment returns 404');
+  await app.close();
+  t.end();
+});
+
+test('a non-owner cannot read payment details or trigger event enrichment', async (t) => {
+  let indexerCalled = false;
+  const indexer = createMockIndexerClient({
+    async getPaymentEvents() {
+      indexerCalled = true;
+      return sampleEvents;
+    },
+  });
+  const { app } = await createTestApp({ indexerClient: indexer }, { payments: [PAYMENT] });
+  const token = generateTestJwt(app, { merchantId: 'merchant_2', ownerId: 'owner_2' });
+  const res = await app.inject({
+    method: 'GET',
+    url: '/api/payments/pay_1?includeEvents=true',
+    headers: { authorization: `Bearer ${token}` },
+  });
+
+  t.equal(res.statusCode, 403, 'cross-merchant detail request is forbidden');
+  t.notOk(indexerCalled, 'unauthorized request does not trigger event lookup');
   await app.close();
   t.end();
 });

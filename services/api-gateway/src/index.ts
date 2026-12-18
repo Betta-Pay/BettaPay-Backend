@@ -99,6 +99,7 @@ import {
   createUpdateMerchantSettingsBody,
   UpdateMerchantNameBody,
   WalletVerifyBody,
+  AuthTokenBody,
   AuthIpScoreQuery,
   SettlementListQuery,
   PaymentListQuery,
@@ -1836,6 +1837,40 @@ export function buildApp(opts: AppOptions = {}) {
   });
 });
 
+fastify.post<{ Body: z.infer<typeof AuthTokenBody> }>('/api/auth/token', {
+  preHandler: [enforceAuthIpReputation],
+  config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+}, async (request, reply) => {
+  let d: z.infer<typeof AuthTokenBody>;
+  try {
+    d = AuthTokenBody.parse(request.body);
+  } catch (err) {
+    await recordAuthIpFailure(request);
+    throw err;
+  }
+
+  const merchant = await prisma.merchant.findFirst({
+    where: { id: d.merchantId, deletedAt: null },
+  });
+  let storedHash = "0".repeat(64);
+  try {
+    if (merchant?.secretHash) {
+      storedHash = decryptField(merchant.secretHash);
+    }
+  } catch {}
+
+  if (!merchant?.secretHash || !timingSafeStrEqual(storedHash, hashSecret(d.secret))) {
+    await recordAuthIpFailure(request);
+    markAuthRejected(request);
+    return reply
+      .code(401)
+      .send(createErrorResponse(ErrorCodes.UNAUTHORIZED, "Invalid credentials"));
+  }
+
+  await recordAuthIpSuccess(request);
+  return reply.send({ token: await signMerchantJwt(merchant.id, merchant.ownerId) });
+});
+
   // Wallet auth challenges are stored in Redis under a TTL (#554), so they
   // expire on their own, are visible to every gateway instance, and are
   // consumed by the first verification attempt.
@@ -2496,7 +2531,14 @@ fastify.get('/api/admin/auth/ip-score', {
       config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
     },
     async (request, reply) => {
-      const d = CreateMerchantBody.parse(request.body);
+      const payload = request.user as MerchantJwtPayload;
+      if (payload.merchantId !== env.ADMIN_ADDRESS) {
+        return reply
+          .code(403)
+          .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Forbidden"));
+      }
+
+          const d = CreateMerchantBody.parse(request.body);
       const secret = d.secret || crypto.randomBytes(24).toString("hex");
       const secretHash = encryptField(hashSecret(secret));
       const merchant = await prisma.$transaction(async (tx) => {
@@ -3244,13 +3286,22 @@ fastify.get('/api/admin/auth/ip-score', {
   fastify.get<{
     Params: { id: string };
     Querystring: { includeEvents?: string };
-  }>("/api/payments/:id", async (request, reply) => {
+  }>("/api/payments/:id", {
+    preValidation: [fastify.authenticate],
+  }, async (request, reply) => {
     const { id } = request.params;
     const payment = await prisma.payment.findUnique({ where: { id } });
     if (!payment)
       return reply
         .code(404)
         .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
+
+    const requesterMerchantId = (request.user as MerchantJwtPayload).merchantId;
+    if (requesterMerchantId !== payment.merchantId && requesterMerchantId !== env.ADMIN_ADDRESS) {
+      return reply
+        .code(403)
+        .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Forbidden"));
+    }
 
     // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
     // enrichment source only: if it is unavailable, `events` is null and the
@@ -3338,8 +3389,6 @@ fastify.get('/api/admin/auth/ip-score', {
       config: { rateLimit: { max: 300, timeWindow: "1 minute" } },
     },
     async (request, reply) => {
-      const d = UpdatePaymentStatusBody.parse(request.body);
-
       const { id } = request.params;
       const payment = await prisma.payment.findUnique({ where: { id } });
       if (!payment)
@@ -3347,6 +3396,14 @@ fastify.get('/api/admin/auth/ip-score', {
           .code(404)
           .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
 
+      const requesterMerchantId = (request.user as MerchantJwtPayload).merchantId;
+      if (requesterMerchantId !== payment.merchantId && requesterMerchantId !== env.ADMIN_ADDRESS) {
+        return reply
+          .code(403)
+          .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Forbidden"));
+      }
+
+          const d = UpdatePaymentStatusBody.parse(request.body);
       const allowed = PAYMENT_STATUS_TRANSITIONS[payment.status] ?? [];
       if (
         !isValidTransition(PAYMENT_STATUS_TRANSITIONS, payment.status, d.status)
