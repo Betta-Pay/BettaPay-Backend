@@ -62,7 +62,25 @@ export function classifyError(error: unknown, statusCode?: number): ErrorClass {
   return 'fatal';
 }
 
-export const PII_FIELD_PATTERNS = [/email/i, /address/i, /secret/i, /key/i, /token/i];
+// #1260: `/key/i` and `/token/i` matched *any* field name containing those
+// substrings anywhere, so a perfectly benign field like `idempotencyKey`
+// got its validation error redacted along with real secrets. Replaced
+// with patterns targeting actual secret field names: `apiKey`/`privateKey`
+// (specific, not a bare "key" substring match), `\btoken\b` (only a field
+// literally named `token`, not `idempotencyKey`/`accessToken`/
+// `idempotencyToken` — camelCase and snake_case names have no `\b` word
+// boundary before the embedded "token"/"key"). `secretKey`/`signingSecret`
+// are already covered by `/secret/i`; `password` had no pattern at all
+// before this and is added.
+export const PII_FIELD_PATTERNS = [
+  /email/i,
+  /address/i,
+  /secret/i,
+  /password/i,
+  /apiKey/i,
+  /privateKey/i,
+  /\btoken\b/i,
+];
 
 export function isPiiField(path: (string | number)[]): boolean {
   return path.some((segment) =>
