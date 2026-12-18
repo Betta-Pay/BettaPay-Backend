@@ -16,7 +16,11 @@ test('shared/validation/currency exports are re-exported by package index', () =
 test('ASSET_DECIMALS: defines correct maximum decimal places for all supported assets', () => {
   // Pin decimals for each supported asset
   assert.strictEqual(ASSET_DECIMALS.USDC, 7, 'USDC should have 7 decimals');
-  assert.strictEqual(ASSET_DECIMALS.EURT, 7, 'EURT should have 7 decimals');
+  // #1257: 6, not 7 — matches settlement-properties.ts's (and the
+  // on-chain contract's EURC bootstrap default) precision; this file
+  // previously disagreed with settlement-engine's own canonical value.
+  assert.strictEqual(ASSET_DECIMALS.EURT, 6, 'EURT should have 6 decimals');
+  assert.strictEqual(ASSET_DECIMALS.XLM, 7, 'XLM should have 7 decimals');
   assert.strictEqual(ASSET_DECIMALS.NGN, 2, 'NGN should have 2 decimals');
 
   // Verify all CurrencyCode enum values have a defined decimal precision
@@ -64,9 +68,14 @@ test('validateAmountPrecision: accepts boundary values at exact precision', () =
     'USDC with exactly 7 decimal places must be accepted',
   );
   assert.strictEqual(
-    validateAmountPrecision('0.0000001', 'EURT'),
+    validateAmountPrecision('0.000001', 'EURT'),
     true,
-    'EURT with exactly 7 decimal places must be accepted',
+    'EURT with exactly 6 decimal places must be accepted',
+  );
+  assert.strictEqual(
+    validateAmountPrecision('100.1234567', 'XLM'),
+    true,
+    'XLM with exactly 7 decimal places must be accepted',
   );
   assert.strictEqual(
     validateAmountPrecision('9999.99', 'NGN'),
@@ -93,11 +102,18 @@ test('validateAmountPrecision: rejects amounts exceeding asset decimal precision
     'USDC with 8 decimals must be rejected',
   );
 
-  // EURT: 7 decimals max, 8 decimals must be rejected
+  // EURT: 6 decimals max, 7 decimals must be rejected
   assert.strictEqual(
-    validateAmountPrecision('50.12345678', 'EURT'),
+    validateAmountPrecision('50.1234567', 'EURT'),
     false,
-    'EURT with 8 decimals must be rejected',
+    'EURT with 7 decimals must be rejected',
+  );
+
+  // XLM: 7 decimals max, 8 decimals must be rejected
+  assert.strictEqual(
+    validateAmountPrecision('50.12345678', 'XLM'),
+    false,
+    'XLM with 8 decimals must be rejected',
   );
 
   // NGN: 2 decimals max, 3 or more decimals must be rejected

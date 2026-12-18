@@ -26,6 +26,7 @@ import {
   createWebhookWorker,
   signPayload,
   verifySignature,
+  isReservedHeaderName,
   canonicalize,
   resolveWebhookConcurrency,
   webhookDeliveryDurationSeconds,
@@ -248,11 +249,23 @@ test('webhook delivery queue mock — exercises success and failure paths', asyn
  * This works because `new Worker(name, processor, opts)` is called inside
  * createWebhookWorker — our subclass intercepts it before any Redis I/O.
  */
+// #1261: createWebhookWorker now re-validates the resolved IP immediately
+// before every delivery attempt. Every pre-existing call site below targets
+// a non-resolvable `.example`/`.test`-style hostname, so without a safe
+// default here every one of them would now fail a *real* DNS lookup before
+// ever reaching the mocked fetchImpl. 93.184.216.34 is this codebase's own
+// established "known-public, non-private IP literal" convention (see
+// shared/validation/webhookSchema.test.ts) — tests that specifically
+// exercise the new DNS-rebinding protection pass their own `dnsResolve`
+// override instead.
+const SAFE_PUBLIC_IP_DNS_RESOLVE = async () => [{ address: '93.184.216.34' }];
+
 function extractProcessor(
   fetchImpl: typeof fetch,
   loggerOverride?: WebhookLogger,
   redisOverride?: DedupRedis,
   workerOpts?: { timeoutMs?: number },
+  dnsResolveOverride?: (hostname: string) => Promise<{ address: string }[]>,
 ): ((job: FakeJob) => Promise<void>) | null {
   let captured: ((job: FakeJob) => Promise<void>) | null = null;
 
@@ -291,6 +304,7 @@ function extractProcessor(
       concurrency: 1,
       redis: redisOverride,
       timeoutMs: workerOpts?.timeoutMs,
+      dnsResolve: dnsResolveOverride ?? SAFE_PUBLIC_IP_DNS_RESOLVE,
     });
 
     // BullMQ v5 stores the processor as `processFn` on the Worker instance
@@ -855,6 +869,28 @@ test('canonicalize — semantically identical payloads produce identical bytes',
   t.end();
 });
 
+test('#1094 — canonicalize serializes Date instances as ISO-8601 strings', (t) => {
+  const at = new Date('2026-01-02T03:04:05.678Z');
+  t.equal(canonicalize(at), '"2026-01-02T03:04:05.678Z"', 'top-level Date');
+  t.equal(
+    canonicalize({ createdAt: at, id: 'evt_1' }),
+    '{"createdAt":"2026-01-02T03:04:05.678Z","id":"evt_1"}',
+    'Date property is not collapsed to {}',
+  );
+  t.equal(
+    canonicalize({ event: { times: [at, { settledAt: at }] } }),
+    '{"event":{"times":["2026-01-02T03:04:05.678Z",{"settledAt":"2026-01-02T03:04:05.678Z"}]}}',
+    'nested Dates inside arrays and objects are preserved',
+  );
+  t.equal(canonicalize({ at: new Date('nope') }), '{"at":null}', 'invalid Date mirrors JSON.stringify (null)');
+  t.equal(
+    canonicalize({ b: at, a: 1 }),
+    canonicalize(JSON.parse(JSON.stringify({ b: at, a: 1 }))),
+    'Date payload canonicalizes identically to its JSON round-trip',
+  );
+  t.end();
+});
+
 test('#567 — signature survives canonical re-serialization (sign & verify the canonical form)', (t) => {
   const secret = 'merchant-secret';
   const payload = {
@@ -925,6 +961,33 @@ test('verifySignature — enforces maxAgeSeconds replay window', (t) => {
   t.ok(verifySignature(body, secret, makeSig(now - 100), { maxAgeSeconds: 300, now }), 'fresh signature within window accepted');
   t.notOk(verifySignature(body, secret, makeSig(now - 400), { maxAgeSeconds: 300, now }), 'signature older than window rejected');
   t.ok(verifySignature(body, secret, makeSig(now - 400)), 'age check is optional — accepted without maxAgeSeconds');
+  t.end();
+});
+
+test('verifySignature — rejects far-future timestamps symmetrically (#1093)', (t) => {
+  const secret = 'secret';
+  const body = canonicalize({ event: { type: 'payment.completed' } });
+  const now = 1_700_000_000;
+
+  const makeSig = (ts: number) => {
+    const hmac = crypto.createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex');
+    return `t=${ts},s=${hmac}`;
+  };
+
+  t.ok(verifySignature(body, secret, makeSig(now + 100), { maxAgeSeconds: 300, now }), 'small forward clock skew accepted');
+  t.ok(verifySignature(body, secret, makeSig(now + 300), { maxAgeSeconds: 300, now }), 'timestamp exactly at +tolerance accepted');
+  t.notOk(verifySignature(body, secret, makeSig(now + 301), { maxAgeSeconds: 300, now }), 'timestamp just beyond +tolerance rejected');
+  t.notOk(verifySignature(body, secret, makeSig(now + 86_400 * 365), { maxAgeSeconds: 300, now }), 'far-future timestamp rejected');
+  t.end();
+});
+
+test('isReservedHeaderName — host and content-length are reserved alongside existing names (#1093)', (t) => {
+  for (const name of ['Content-Type', 'X-BettaPay-Signature', 'Host', 'HOST', 'host', 'Content-Length', 'content-length']) {
+    t.ok(isReservedHeaderName(name), `${name} is reserved`);
+  }
+  for (const name of ['Idempotency-Key', 'X-Safe-Header', 'Authorization']) {
+    t.notOk(isReservedHeaderName(name), `${name} is not reserved`);
+  }
   t.end();
 });
 
@@ -1149,6 +1212,8 @@ test('worker processor — custom headers cannot override Content-Type or the si
     headers: {
       'content-type': 'text/plain',
       'X-BETTAPAY-SIGNATURE': 'forged',
+      Host: 'evil.example',
+      'Content-Length': '1',
       'X-Safe-Header': 'kept',
     },
   });
@@ -1158,6 +1223,8 @@ test('worker processor — custom headers cannot override Content-Type or the si
   t.equal(capturedHeaders['Content-Type'], 'application/json', 'Content-Type cannot be overridden (case-insensitive)');
   t.notEqual(capturedHeaders['X-BettaPay-Signature'], 'forged', 'signature cannot be spoofed via custom headers (case-insensitive)');
   t.ok(capturedHeaders['X-BettaPay-Signature']?.startsWith('t='), 'real computed signature is sent instead');
+  t.equal(capturedHeaders['Host'], undefined, 'Host cannot be set via custom headers');
+  t.equal(capturedHeaders['Content-Length'], undefined, 'Content-Length cannot be set via custom headers');
   t.equal(capturedHeaders['X-Safe-Header'], 'kept', 'non-reserved custom headers still pass through');
   t.end();
 });
@@ -1192,27 +1259,34 @@ test('worker processor — no custom headers means only the defaults are sent', 
 
 // ── Part 7: Webhook deduplication (Redis SET NX) ──────────────────────────
 
-test('worker processor — deliver webhook records eventId in Redis', async (t) => {
-  let redisKey = '';
-  let redisValue = '';
-  let redisMode = '';
-  let redisDuration = '';
-  let redisFlag = '';
-
-  const mockRedis: DedupRedis = {
+/** In-memory DedupRedis that records every command for ordering assertions. */
+function makeFakeDedupRedis(initial: Record<string, string> = {}) {
+  const store = new Map(Object.entries(initial));
+  const calls: string[] = [];
+  const redis: DedupRedis = {
     set: async (key, value, mode, duration, flag) => {
-      redisKey = key;
-      redisValue = value;
-      redisMode = mode;
-      redisDuration = duration;
-      redisFlag = flag;
+      calls.push(`set ${key} ${value} ${mode} ${duration} ${flag}`);
+      if (flag === 'NX' && store.has(key)) return null;
+      store.set(key, value);
       return 'OK';
     },
+    get: async (key) => {
+      calls.push(`get ${key}`);
+      return store.get(key) ?? null;
+    },
+    del: async (key) => {
+      calls.push(`del ${key}`);
+      return store.delete(key) ? 1 : 0;
+    },
   };
+  return { redis, store, calls };
+}
 
+test('worker processor — deliver webhook records eventId in Redis', async (t) => {
+  const { redis, store, calls } = makeFakeDedupRedis();
   const mockFetch: typeof fetch = async () => ({ ok: true, status: 200 } as Response);
 
-  const processor = extractProcessor(mockFetch, undefined, mockRedis);
+  const processor = extractProcessor(mockFetch, undefined, redis);
   if (!processor) {
     t.pass('Worker constructor unavailable (no Redis) — dedup test skipped');
     t.end();
@@ -1227,11 +1301,89 @@ test('worker processor — deliver webhook records eventId in Redis', async (t) 
 
   await processor(job as any);
 
-  t.equal(redisKey, 'webhook_sent:evt_123', 'uses webhook_sent:{eventId} key');
-  t.equal(redisValue, '1', 'sets value to 1');
-  t.equal(redisMode, 'PX', 'uses PX mode');
-  t.equal(redisDuration, '3600000', 'TTL is 3600000 ms (1 hour)');
-  t.equal(redisFlag, 'NX', 'uses NX flag');
+  t.ok(
+    calls.includes('set webhook_sent:evt_123 1 PX 3600000 NX'),
+    'uses webhook_sent:{eventId} key, value 1, 1-hour PX TTL, NX flag',
+  );
+  t.equal(store.get('webhook_sent:evt_123'), '1', 'sent marker persisted');
+  t.notOk(store.has('webhook_inflight:evt_123'), 'in-flight lock released after delivery');
+  t.end();
+});
+
+test('worker processor — webhook_sent is marked only after fetch succeeds (#1092)', async (t) => {
+  const { redis, calls } = makeFakeDedupRedis();
+  const mockFetch: typeof fetch = async () => {
+    calls.push('fetch');
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const processor = extractProcessor(mockFetch, undefined, redis);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — ordering test skipped');
+    t.end();
+    return;
+  }
+
+  await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {}, eventId: 'evt_order' }) as any);
+
+  const fetchIdx = calls.indexOf('fetch');
+  const sentIdx = calls.findIndex((c) => c.startsWith('set webhook_sent:evt_order'));
+  t.ok(fetchIdx >= 0 && sentIdx >= 0, 'both fetch and sent marker happened');
+  t.ok(sentIdx > fetchIdx, 'webhook_sent written after fetchImpl resolved');
+  t.end();
+});
+
+test('worker processor — failed fetch does not mark webhook_sent and retry still delivers (#1092)', async (t) => {
+  const { redis, store } = makeFakeDedupRedis();
+  let calls = 0;
+  const mockFetch: typeof fetch = async () => {
+    calls++;
+    if (calls === 1) throw new Error('ECONNRESET');
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const processor = extractProcessor(mockFetch, undefined, redis);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — failed fetch test skipped');
+    t.end();
+    return;
+  }
+
+  const job = makeFakeJob({ url: 'https://merchant.example/hook', event: {}, eventId: 'evt_retry' });
+
+  let threw = false;
+  try {
+    await processor(job as any);
+  } catch {
+    threw = true;
+  }
+  t.ok(threw, 'first attempt throws so BullMQ retries');
+  t.notOk(store.has('webhook_sent:evt_retry'), 'failed attempt did not mark webhook_sent');
+  t.notOk(store.has('webhook_inflight:evt_retry'), 'in-flight lock released after failure');
+
+  await processor({ ...job, attemptsMade: 1 } as any);
+  t.equal(calls, 2, 'retry was not skipped as a duplicate');
+  t.equal(store.get('webhook_sent:evt_retry'), '1', 'successful retry marks webhook_sent');
+  t.end();
+});
+
+test('worker processor — non-2xx response does not mark webhook_sent (#1092)', async (t) => {
+  const { redis, store } = makeFakeDedupRedis();
+  const mockFetch: typeof fetch = async () => ({ ok: false, status: 503 } as Response);
+
+  const processor = extractProcessor(mockFetch, undefined, redis);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — non-2xx test skipped');
+    t.end();
+    return;
+  }
+
+  try {
+    await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {}, eventId: 'evt_503' }) as any);
+  } catch {
+    // expected
+  }
+  t.notOk(store.has('webhook_sent:evt_503'), '5xx did not mark webhook_sent');
   t.end();
 });
 
@@ -1243,19 +1395,13 @@ test('worker processor — duplicate eventId is skipped and warning logged', asy
     error: (obj, msg) => logs.push({ level: 'error', obj, msg }),
   };
 
-  let callCount = 0;
-  const mockRedis: DedupRedis = {
-    set: async () => {
-      callCount++;
-      return null; // NX fails — key already exists
-    },
-  };
+  const { redis, store } = makeFakeDedupRedis({ 'webhook_sent:evt_dup': '1' });
 
   const mockFetch: typeof fetch = async () => {
     throw new Error('should not be called');
   };
 
-  const processor = extractProcessor(mockFetch, logger, mockRedis);
+  const processor = extractProcessor(mockFetch, logger, redis);
   if (!processor) {
     t.pass('Worker constructor unavailable (no Redis) — dedup skip test skipped');
     t.end();
@@ -1270,10 +1416,30 @@ test('worker processor — duplicate eventId is skipped and warning logged', asy
 
   await processor(job as any);
 
-  t.equal(callCount, 1, 'Redis set was called once');
   const warnLogs = logs.filter((l) => l.level === 'warn');
   t.ok(warnLogs.length >= 1, 'warning log emitted');
   t.ok(warnLogs.some((l) => l.msg.includes('Duplicate')), 'warning mentions duplicate');
+  t.notOk(store.has('webhook_inflight:evt_dup'), 'in-flight lock released when skipping');
+  t.end();
+});
+
+test('worker processor — concurrent delivery in flight is skipped', async (t) => {
+  const { redis } = makeFakeDedupRedis({ 'webhook_inflight:evt_busy': '1' });
+  let delivered = false;
+  const mockFetch: typeof fetch = async () => {
+    delivered = true;
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const processor = extractProcessor(mockFetch, undefined, redis);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — in-flight test skipped');
+    t.end();
+    return;
+  }
+
+  await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {}, eventId: 'evt_busy' }) as any);
+  t.false(delivered, 'second worker did not deliver while another holds the lock');
   t.end();
 });
 
@@ -1281,6 +1447,8 @@ test('worker processor — Redis unavailable fails closed (throws without delive
   let delivered = false;
   const mockRedis: DedupRedis = {
     set: async () => { throw new Error('ECONNREFUSED'); },
+    get: async () => { throw new Error('ECONNREFUSED'); },
+    del: async () => { throw new Error('ECONNREFUSED'); },
   };
 
   const mockFetch: typeof fetch = async () => {
@@ -1311,6 +1479,200 @@ test('worker processor — Redis unavailable fails closed (throws without delive
 
   t.true(threw, 'processor throws when Redis dedup check fails (fail-closed)');
   t.false(delivered, 'webhook was NOT delivered when Redis dedup failed');
+  t.end();
+});
+
+// ── Part 7b: Redirects are never followed (#1092) ────────────────────────────
+
+test('worker processor — passes redirect: "manual" to fetchImpl', async (t) => {
+  let redirectMode: RequestRedirect | undefined;
+  const mockFetch: typeof fetch = async (_input, init) => {
+    redirectMode = init?.redirect;
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const processor = extractProcessor(mockFetch);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — redirect mode test skipped');
+    t.end();
+    return;
+  }
+
+  await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {} }) as any);
+  t.equal(redirectMode, 'manual', 'fetch is told not to follow redirects');
+  t.end();
+});
+
+test('worker processor — 3xx redirect is rejected as a delivery failure', async (t) => {
+  for (const status of [301, 302, 307, 308]) {
+    const { redis, store } = makeFakeDedupRedis();
+    const fetchedUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      fetchedUrls.push(String(input));
+      return {
+        ok: false,
+        status,
+        headers: new Headers({ location: 'http://169.254.169.254/latest/meta-data/' }),
+      } as Response;
+    };
+
+    const processor = extractProcessor(mockFetch, undefined, redis);
+    if (!processor) {
+      t.pass('Worker constructor unavailable (no Redis) — redirect rejection test skipped');
+      t.end();
+      return;
+    }
+
+    let error: Error | null = null;
+    try {
+      await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {}, eventId: `evt_${status}` }) as any);
+    } catch (err) {
+      error = err as Error;
+    }
+
+    t.ok(error?.message.includes('Redirect'), `HTTP ${status} throws a redirect delivery failure`);
+    t.same(fetchedUrls, ['https://merchant.example/hook'], `HTTP ${status} Location was not followed`);
+    t.notOk(store.has(`webhook_sent:evt_${status}`), `HTTP ${status} did not mark webhook_sent`);
+  }
+  t.end();
+});
+
+test('worker processor — opaqueredirect response is rejected', async (t) => {
+  const mockFetch: typeof fetch = async () => ({ ok: false, status: 0, type: 'opaqueredirect' } as Response);
+
+  const processor = extractProcessor(mockFetch);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — opaqueredirect test skipped');
+    t.end();
+    return;
+  }
+
+  let threw = false;
+  try {
+    await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {} }) as any);
+  } catch (err) {
+    threw = (err as Error).message.includes('Redirect');
+  }
+  t.ok(threw, 'opaqueredirect treated as a redirect failure');
+  t.end();
+});
+
+// ── Part 7c: delivery-time IP revalidation (#1261) ───────────────────────────
+//
+// Registration-time SSRF validation (shared/validation/webhookSchema.ts,
+// #900) only checks the hostname once, when a webhook is created. A
+// worker's delivery attempt can run much later (the first attempt, or any
+// BullMQ retry) — long enough for DNS to have been repointed at a private/
+// loopback/metadata address since. These tests exercise the worker's own
+// re-check, which runs immediately before every fetchImpl call.
+
+test('worker processor — rejects delivery when the hostname now resolves to a private IP (DNS rebinding)', async (t) => {
+  let fetchCalled = false;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const rebindToLoopback = async () => [{ address: '127.0.0.1' }];
+  const processor = extractProcessor(mockFetch, undefined, undefined, undefined, rebindToLoopback);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — DNS rebinding test skipped');
+    t.end();
+    return;
+  }
+
+  let error: Error | null = null;
+  try {
+    await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {} }) as any);
+  } catch (err) {
+    error = err as Error;
+  }
+
+  t.ok(error?.message.includes('rebinding') || error?.message.includes('private'), 'delivery is refused with a clear error');
+  t.notOk(fetchCalled, 'fetchImpl is never reached once the resolved IP fails revalidation');
+  t.end();
+});
+
+test('worker processor — rejects delivery when the hostname resolves to the cloud metadata address', async (t) => {
+  let fetchCalled = false;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const rebindToMetadata = async () => [{ address: '169.254.169.254' }];
+  const processor = extractProcessor(mockFetch, undefined, undefined, undefined, rebindToMetadata);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — metadata rebinding test skipped');
+    t.end();
+    return;
+  }
+
+  let threw = false;
+  try {
+    await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {} }) as any);
+  } catch {
+    threw = true;
+  }
+  t.ok(threw, 'delivery to the cloud metadata IP is refused');
+  t.notOk(fetchCalled, 'fetchImpl is never reached');
+  t.end();
+});
+
+test('worker processor — rejects a loopback IP literal target without a DNS lookup', async (t) => {
+  let fetchCalled = false;
+  let resolverCalled = false;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200 } as Response;
+  };
+  const resolverThatMustNotRun = async () => {
+    resolverCalled = true;
+    return [{ address: '93.184.216.34' }];
+  };
+
+  const processor = extractProcessor(mockFetch, undefined, undefined, undefined, resolverThatMustNotRun);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — IP literal test skipped');
+    t.end();
+    return;
+  }
+
+  let threw = false;
+  try {
+    await processor(makeFakeJob({ url: 'http://127.0.0.1:8080/hook', event: {} }) as any);
+  } catch {
+    threw = true;
+  }
+  t.ok(threw, 'an IP-literal target is checked directly, with no DNS step at all');
+  t.notOk(fetchCalled, 'fetchImpl is never reached');
+  t.notOk(resolverCalled, 'a target that is already an IP literal needs no DNS resolution');
+  t.end();
+});
+
+test('worker processor — delivers normally when the resolved IP is public', async (t) => {
+  let fetchCalled = false;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const resolvesToPublicIp = async () => [{ address: '93.184.216.34' }];
+  const processor = extractProcessor(mockFetch, undefined, undefined, undefined, resolvesToPublicIp);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — public resolution test skipped');
+    t.end();
+    return;
+  }
+
+  let threw = false;
+  try {
+    await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {} }) as any);
+  } catch {
+    threw = true;
+  }
+  t.notOk(threw, 'a genuinely public resolved IP does not block delivery');
+  t.ok(fetchCalled, 'fetchImpl is reached once revalidation passes');
   t.end();
 });
 
