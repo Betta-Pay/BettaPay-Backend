@@ -978,6 +978,15 @@ export async function dispatchPendingWebhookDeliveries(
             signingSecret: decryptedSecret,
             subscriptionId: delivery.subscriptionId,
             headers: delivery.headers ?? undefined,
+            // #1261: without eventId, createWebhookWorker's in-flight/sent
+            // dedup (webhook_inflight:{eventId}/webhook_sent:{eventId}) never
+            // engages for this, the primary dispatch path for every normal
+            // indexed-event-triggered delivery. `delivery.id` (this specific
+            // (event, subscription) delivery row) is the correct granularity
+            // -- the same key the BullMQ jobId below already uses, since one
+            // underlying indexed event can fan out to multiple independent
+            // subscriber deliveries that must not dedupe against each other.
+            eventId: delivery.id,
           },
           { jobId: `indexed-event-delivery-${delivery.id}` },
         );
@@ -2015,6 +2024,16 @@ fastify.post<{ Params: { id: string } }>(
         signingSecret,
         subscriptionId,
         headers: job.data.headers,
+        // #1261: preserve the original delivery's eventId (buildDeadLetterPayload
+        // spreads the failed job's own data, so it survives into the DLQ
+        // archive) so this replay still dedupes correctly. Jobs dead-lettered
+        // before this fix existed have neither field; fall back to the DLQ
+        // entry's own id so a replay is still eventId-tagged rather than
+        // bypassing dedup entirely.
+        eventId:
+          (job.data as Record<string, unknown>).eventId ??
+          (job.data as Record<string, unknown>).originalJobId ??
+          id,
       });
     } catch (err) {
       fastify.log.error(

@@ -17,6 +17,7 @@
     "lint": "node ../../scripts/lint.mjs"
   },
   "dependencies": {
+    "@bettapay/validation": "workspace:^",
     "bullmq": "^5.79.1",
     "ioredis": "^5.11.1",
     "prom-client": "^15.1.0"

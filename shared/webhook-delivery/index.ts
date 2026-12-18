@@ -66,8 +66,11 @@
 
 import { Queue, Worker, type ConnectionOptions, type WorkerOptions, type QueueOptions } from 'bullmq';
 import crypto from 'crypto';
+import dns from 'node:dns';
+import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import client from 'prom-client';
+import { isPrivateOrRestrictedIp, stripIpv6Brackets } from '@bettapay/validation';
 
 /**
  * Prometheus histogram recording webhook delivery duration in seconds (#897).
@@ -174,6 +177,10 @@ export interface WebhookWorkerOptions {
   logger?: WebhookLogger;
   /** Injectable fetch implementation — used by tests to avoid real HTTP. */
   fetchImpl?: typeof fetch;
+  /** Injectable DNS resolver for delivery-time IP revalidation (#1261) —
+   *  used by tests to avoid real DNS lookups. Defaults to
+   *  `dns.promises.lookup(hostname, { all: true })`. */
+  dnsResolve?: (hostname: string) => Promise<{ address: string }[]>;
   /** Optional Redis client for webhook deduplication.  When set together with
    *  an eventId on the job, the worker takes a short-lived in-flight lock
    *  (`webhook_inflight:{eventId}`) before dispatch and skips the delivery if
@@ -417,6 +424,52 @@ async function releaseInflightLock(redis: DedupRedis, key: string, logger?: Webh
 }
 
 /**
+ * Issue #1261: re-validates the target's resolved IP address immediately
+ * before each delivery attempt connects, not just once at webhook
+ * registration time (`validateWebhookTestTarget`, #900).
+ *
+ * A URL can pass registration-time validation when its hostname resolves
+ * to a public IP, then have its DNS record repointed at a private/
+ * loopback/metadata address before a later delivery attempt (the first
+ * attempt, or any BullMQ retry, which can run minutes to hours later) —
+ * classic TOCTOU DNS rebinding. Re-resolving and re-checking right before
+ * the HTTP call shrinks that window from "the whole registration-to-
+ * delivery lifetime" to "the gap between this check and `fetchImpl`'s own
+ * connect", which is as close to true IP pinning as is achievable without
+ * replacing the Fetch API this module (and its existing tests) is built
+ * around with a lower-level HTTP client that exposes a `lookup` override.
+ *
+ * Fails closed: any resolution failure, or any resolved address being
+ * private/restricted, throws — caught by the same retry logic already
+ * wrapping the delivery attempt below.
+ */
+async function assertDeliveryTargetIsSafe(
+  urlString: string,
+  dnsResolve: (hostname: string) => Promise<{ address: string }[]>,
+): Promise<void> {
+  const url = new URL(urlString);
+  const hostname = stripIpv6Brackets(url.hostname);
+
+  if (net.isIP(hostname)) {
+    if (isPrivateOrRestrictedIp(hostname)) {
+      throw new Error(
+        `[webhook-delivery] Refusing delivery to private/restricted IP literal: ${hostname}`,
+      );
+    }
+    return;
+  }
+
+  const records = await dnsResolve(hostname);
+  for (const { address } of records) {
+    if (isPrivateOrRestrictedIp(address)) {
+      throw new Error(
+        `[webhook-delivery] Refusing delivery: ${hostname} resolved to private/restricted IP ${address} (possible DNS rebinding)`,
+      );
+    }
+  }
+}
+
+/**
  * Creates a BullMQ Worker that processes webhook delivery jobs.
  *
  * Each job attempt POSTs `event` as JSON to `url` with a bounded timeout.
@@ -437,6 +490,7 @@ export function createWebhookWorker(
     concurrency = resolveWebhookConcurrency(), // Env-driven default (#516)
     logger,
     fetchImpl = fetch,
+    dnsResolve = (hostname: string) => dns.promises.lookup(hostname, { all: true }),
     workerOptions = {},
   } = opts;
 
@@ -519,6 +573,12 @@ export function createWebhookWorker(
       let observed = false;
 
       try {
+        // #1261: re-check the resolved IP immediately before connecting —
+        // see assertDeliveryTargetIsSafe's own doc comment for why this is
+        // "as close to IP pinning as achievable here" rather than a literal
+        // pin.
+        await assertDeliveryTargetIsSafe(url, dnsResolve);
+
         const response = await fetchImpl(url, {
           method: 'POST',
           headers,
