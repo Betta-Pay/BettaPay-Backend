@@ -23,6 +23,11 @@ services:
       targetMemoryPercent: 60
     healthCheckPath: /api/health
     buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    # #1263: runs once per deploy, before this service's new instance starts.
+    # Prisma's own advisory lock makes `migrate deploy` safe to also list on
+    # other services if a future blueprint change needs that; one service
+    # owning it keeps a normal deploy's migration log in one place.
+    preDeployCommand: pnpm exec prisma migrate deploy
     startCommand: pnpm --filter api-gateway start
     envVars:
       - key: NODE_VERSION

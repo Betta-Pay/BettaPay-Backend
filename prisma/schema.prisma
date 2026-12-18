@@ -58,15 +58,18 @@ model Payment {
   merchantId              String
   merchant                Merchant      @relation(fields: [merchantId], references: [id])
   payerId                 String?
-  amount                  Decimal       @db.Decimal(18, 6)
+  // #1263: widened from Decimal(18,6) — 6 decimal places truncated XLM/USDC
+  // amounts, which use 7-decimal stroops (ASSET_DECIMALS).
+  amount                  Decimal       @db.Decimal(19, 7)
   asset                   String
   status                  PaymentStatus @default(initiated)
   reference               String?
   createdAt               DateTime      @default(now())
   // Idempotency support: optional client-supplied key with 24-hour TTL.
-  // The @unique constraint is the database-level race guard that prevents
-  // duplicate creation even under concurrent requests.
-  idempotencyKey          String?       @unique
+  // #1263: scoped to [merchantId, idempotencyKey] instead of a bare global
+  // unique — a global unique let two different merchants collide on the
+  // same client-chosen key string.
+  idempotencyKey          String?
   idempotencyKeyExpiresAt DateTime?
   // FX conversion metadata (populated when convertTo is supplied at creation)
   convertTo               String?
@@ -75,6 +78,7 @@ model Payment {
   fxQuoteId               String?
   fxQuoteExpiresAt        DateTime?
 
+  @@unique([merchantId, idempotencyKey])
   @@index([merchantId, createdAt(sort: Desc)])
   @@index([merchantId, status, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
@@ -105,11 +109,18 @@ model Settlement {
   // its settlements instead of deleting them or leaving an orphaned reference.
   batchId                 String?
   batch                   SettlementBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  // #1263: on-chain Stellar transaction hash for a completed settlement, and
+  // when the processing attempt (soroban submission) started — needed to
+  // detect stuck in-flight settlements independent of completedAt.
+  txHash                  String?
+  processingStartedAt     DateTime?
   initiatedAt             DateTime         @default(now())
   completedAt             DateTime?
   // Atomic idempotency guard: unique constraint prevents duplicate settlements
   // under concurrent requests even if Redis SET NX is unavailable (#240).
-  idempotencyKey          String?          @unique
+  // #1263: scoped to [merchantId, idempotencyKey] instead of a bare global
+  // unique, matching Payment — see that model's comment.
+  idempotencyKey          String?
   idempotencyKeyExpiresAt DateTime?
   // Fee audit snapshot — records the exact fee parameters used at settlement
   // time for forensic analysis of historical fees (#330).
@@ -126,11 +137,13 @@ model Settlement {
   // update so concurrent writers cannot silently overwrite each other.
   version                 Int              @default(0)
 
+  @@unique([merchantId, idempotencyKey])
   @@index([initiatedAt(sort: Desc)])
   @@index([merchantId, initiatedAt(sort: Desc)])
   @@index([merchantId, status, initiatedAt(sort: Desc)])
   @@index([supersededById])
   @@index([batchId])
+  @@index([txHash])
   // #622 — supports the idempotency-key cleanup job's scan for expired keys.
   @@index([idempotencyKeyExpiresAt])
 }
@@ -152,6 +165,9 @@ model IndexedEvent {
   // Postgres index (see migration 20260901000000_dedupe_null_stellarid_indexed_events,
   // #612) is created with it so that two events sharing a (contractId, ledger)
   // pair and a NULL stellarId are also rejected as duplicates.
+  // #1263: reverse side of IndexedEventWebhookDelivery.indexedEvent.
+  webhookDeliveries IndexedEventWebhookDelivery[]
+
   @@unique([stellarId, contractId, ledger])
   @@index([ledger])
   @@index([type])
@@ -181,8 +197,15 @@ enum WebhookDeliveryStatus {
 
 model IndexedEventWebhookDelivery {
   id             String                @id
-  indexedEventId String
-  subscriptionId String
+  // #1263: nullable so onDelete: SetNull can preserve this delivery's audit
+  // history (it already snapshots `event`/`url` independently) when the
+  // source IndexedEvent is cleaned up or the subscription is deleted —
+  // neither had an FK before, so a cleanup/delete left silently dangling
+  // string references instead of either blocking or nulling them.
+  indexedEventId String?
+  indexedEvent   IndexedEvent?         @relation(fields: [indexedEventId], references: [id], onDelete: SetNull)
+  subscriptionId String?
+  subscription   WebhookSubscription?  @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   url            String
   event          Json
   signingSecret  String?
@@ -211,6 +234,8 @@ model WebhookSubscription {
   lastTestedAt       DateTime?
   lastTestStatus     String?
   lastTestStatusCode Int?
+  // #1263: reverse side of IndexedEventWebhookDelivery.subscription.
+  deliveries         IndexedEventWebhookDelivery[]
 }
 
 model AuditLog {
@@ -253,4 +278,15 @@ model SettlementBatch {
   createdAt   DateTime     @default(now())
   processedAt DateTime?
   settlements Settlement[]
+}
+
+// #1263: persistent per-contract indexer position. Multi-contract indexing
+// (CONTRACT_IDS) currently has no durable cursor — each poll cycle re-derives
+// its starting point from IndexedEvent/the RPC's own position rather than
+// a dedicated row, which this model exists to back going forward.
+model IndexerCursor {
+  id         String   @id @default(cuid())
+  contractId String   @unique
+  lastLedger Int
+  updatedAt  DateTime @updatedAt
 }

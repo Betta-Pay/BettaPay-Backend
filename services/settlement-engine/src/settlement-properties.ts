@@ -6,6 +6,11 @@
  */
 
 import BigNumber from 'bignumber.js';
+// #1257: ASSET_DECIMALS is the single canonical source of per-asset decimal
+// precision, shared with shared/validation/currency.ts, instead of this
+// file keeping its own, independently-drifting copy (it previously
+// disagreed with currency.ts on EURT: 6 here vs 7 there).
+import { ASSET_DECIMALS } from '@bettapay/validation';
 
 export interface SystemThresholds {
   minLimitDefault: string;
@@ -27,28 +32,13 @@ export interface AssetPrecisionConfig {
   roundingMode: 'down' | 'half-up' | 'up';
 }
 
-export const ASSET_PRECISION_MAPPINGS: Record<string, AssetPrecisionConfig> = {
-  USDC: {
-    assetCode: 'USDC',
-    decimals: 7,
-    roundingMode: 'down',
-  },
-  EURT: {
-    assetCode: 'EURT',
-    decimals: 6,
-    roundingMode: 'down',
-  },
-  XLM: {
-    assetCode: 'XLM',
-    decimals: 7,
-    roundingMode: 'down',
-  },
-  NGN: {
-    assetCode: 'NGN',
-    decimals: 2,
-    roundingMode: 'down',
-  },
-};
+export const ASSET_PRECISION_MAPPINGS: Record<string, AssetPrecisionConfig> =
+  Object.fromEntries(
+    Object.entries(ASSET_DECIMALS).map(([assetCode, decimals]) => [
+      assetCode,
+      { assetCode, decimals, roundingMode: 'down' as const },
+    ]),
+  );
 
 /**
  * Returns the decimal precision configuration for a given asset code.

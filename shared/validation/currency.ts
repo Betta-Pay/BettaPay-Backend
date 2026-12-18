@@ -5,10 +5,14 @@ export const CurrencyCode = z.enum(['USDC', 'EURT', 'NGN']);
 
 export type CurrencyCode = z.infer<typeof CurrencyCode>;
 
+// #1257: single canonical source for every package (previously
+// settlement-properties.ts kept its own, disagreeing copy: EURT: 6 vs this
+// file's 7, and included XLM, which this map omitted entirely).
 /** Maximum decimal places per supported asset. */
 export const ASSET_DECIMALS: Record<string, number> = {
   USDC: 7,
-  EURT: 7,
+  EURT: 6,
+  XLM: 7,
   NGN: 2,
 };
 

@@ -2829,23 +2829,19 @@ fastify.get('/api/admin/auth/ip-score', {
       });
       if (!merchant) {
         reply.code(404);
-        return {
-          error: createErrorResponse(
-            ErrorCodes.NOT_FOUND,
-            "Merchant not found",
-          ),
-        };
+        return createErrorResponse(
+          ErrorCodes.NOT_FOUND,
+          "Merchant not found",
+        );
       }
 
       // Check authorization: service-auth can view any merchant, JWT callers only their own
       if (!isServiceAuth && payload.merchantId !== id) {
         reply.code(403);
-        return {
-          error: createErrorResponse(
-            ErrorCodes.FORBIDDEN,
-            "You do not have access to this merchant",
-          ),
-        };
+        return createErrorResponse(
+          ErrorCodes.FORBIDDEN,
+          "You do not have access to this merchant",
+        );
       }
 
       return { data: merchant };
@@ -3338,6 +3334,7 @@ fastify.get('/api/admin/auth/ip-score', {
       if (scopedIdempotencyKey !== null) {
         const existing = await prisma.payment.findFirst({
           where: {
+            merchantId: d.merchantId,
             idempotencyKey: scopedIdempotencyKey,
             idempotencyKeyExpiresAt: { gt: new Date() },
           },

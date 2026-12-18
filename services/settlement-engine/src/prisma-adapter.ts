@@ -151,9 +151,16 @@ export async function createSettlementWithUniqueGuard(
 
         const idempotencyKey =
           typeof data.idempotencyKey === 'string' ? data.idempotencyKey : undefined;
-        if (idempotencyKey) {
+        // #1263: idempotencyKey is now unique only as part of
+        // [merchantId, idempotencyKey], not on its own.
+        if (idempotencyKey && typeof data.merchantId === 'string') {
           const existingByKey = await tx.settlement.findUnique({
-            where: { idempotencyKey },
+            where: {
+              merchantId_idempotencyKey: {
+                merchantId: data.merchantId,
+                idempotencyKey,
+              },
+            },
           });
           if (existingByKey) return existingByKey;
         }
