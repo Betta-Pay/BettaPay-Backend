@@ -28,9 +28,9 @@ process.env.AUTH_IP_THRESHOLD = '1000000';
 
 // ── Client IP resolution ───────────────────────────────────────────────────
 
-test('resolveClientIp prefers the leftmost X-Forwarded-For entry', (t) => {
-  t.equal(resolveClientIp('203.0.113.7, 10.0.0.1', '10.0.0.1'), '203.0.113.7', 'proxy chain');
-  t.equal(resolveClientIp(['203.0.113.7'], '10.0.0.1'), '203.0.113.7', 'header sent as an array');
+test('resolveClientIp uses Fastify IP and ignores untrusted forwarded headers', (t) => {
+  t.equal(resolveClientIp('203.0.113.7, 10.0.0.1', '10.0.0.1'), '10.0.0.1', 'spoofed proxy chain');
+  t.equal(resolveClientIp(['203.0.113.7'], '10.0.0.1'), '10.0.0.1', 'array-valued spoofed header');
   t.equal(resolveClientIp(undefined, '10.0.0.1'), '10.0.0.1', 'falls back to the socket address');
   t.equal(resolveClientIp('', '10.0.0.1'), '10.0.0.1', 'ignores an empty header');
   t.equal(resolveClientIp('  , 10.0.0.1', '10.0.0.1'), '10.0.0.1', 'ignores a blank first entry');
@@ -127,7 +127,7 @@ test('rateLimitIdentityOf verifies a token once and memoizes the result', (t) =>
   const second = rateLimitIdentityOf(request, verify);
 
   t.equal(first.merchantId, 'merchant-a', 'merchant resolved from the token');
-  t.equal(first.ip, '203.0.113.7', 'IP resolved through the proxy header');
+  t.equal(first.ip, '10.0.0.1', 'IP comes from Fastify request.ip, not the header');
   t.equal(second, first, 'the same identity object is reused');
   t.equal(verifications, 1, 'the token is verified once per request');
   t.end();
