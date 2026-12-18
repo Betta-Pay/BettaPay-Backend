@@ -49,6 +49,9 @@ import {
   computeSettlementAmounts,
   computeReconciliationDiff,
   SettlementAmountError,
+  getUtcDayStart,
+  validateMerchantForSettlement,
+  validateAndComputeSettlementItem,
 } from './settlement-amounts.js';
 import type {
   DiscountTier,
@@ -72,7 +75,7 @@ import {
 import {
   DOMAIN_EVENTS_QUEUE,
   createDomainEventProcessor,
-  type MirrorDelegate,
+  type PaymentDelegate,
 } from './domain-events-consumer.js';
 import {
   acquireSemaphore,
@@ -117,6 +120,7 @@ function redactReconcileLog<T extends Record<string, unknown>>(obj: T): T {
 }
 
 import { startSettlementReaper } from './settlement-reaper.js';
+import { startSupersededCleanupScheduler } from './superseded-cleanup.js';
 import { runSettlementBatching } from './settlement-batch-processor.js';
 import {
   validateEnvOrExit,
@@ -639,13 +643,12 @@ const worker = new Worker(
   },
 );
 
-// Domain events consumer (#770): mirrors payment.created events emitted by
-// the gateway. Runs in parallel with the reconcile endpoint; an empty queue
-// is an idle poll and a missing mirror table is a guarded no-op.
+// Domain events consumer (#770, #1227): processes payment.created events
+// into the canonical Payment table (`prisma.payment`).
 const domainWorker = new Worker(
   DOMAIN_EVENTS_QUEUE,
   createDomainEventProcessor(
-    () => (prisma as unknown as { paymentMirror?: MirrorDelegate }).paymentMirror,
+    () => prisma.payment as unknown as PaymentDelegate,
     fastify.log,
   ),
   { connection: redis, concurrency: 10 },
@@ -978,31 +981,17 @@ fastify.get<{ Querystring: ReconcileQuery }>('/api/settlements/reconcile', { pre
       orderBy: { initiatedAt: 'desc' },
     });
 
-    // 2. Fetch api-gateway records via HTTP call
+    // 2. Fetch all matching api-gateway records across all pages using x-service-token (#1228)
     const gatewayUrl = env.API_GATEWAY_URL ?? process.env.API_GATEWAY_URL ?? 'http://localhost:3000';
-    const url = new URL(`${gatewayUrl}/api/settlements`);
-    if (merchantId) url.searchParams.append('merchantId', merchantId);
-    if (from) url.searchParams.append('from', from);
-    if (to) url.searchParams.append('to', to);
-
-    const token = env.INTER_SERVICE_SECRET;
-
     let gatewayRecords: any[] = [];
     try {
-      const response = await fetch(url.toString(), {
-        headers: propagateTracingHeaders(request.headers as Record<string, string>, {
-          'x-service-token': token,
-          'Content-Type': 'application/json',
-        }),
-        signal: AbortSignal.timeout(env.WRITE_TIMEOUT_MS),
-      });
-
-      if (!response.ok) {
-        throw new Error(`API Gateway returned status ${response.status}`);
-      }
-
-      const data = await response.json() as { data: any[] };
-      gatewayRecords = data.data;
+      gatewayRecords = await fetchAllGatewaySettlements(
+        gatewayUrl,
+        { merchantId, from, to },
+        request.headers as Record<string, string>,
+        env.INTER_SERVICE_SECRET,
+        env.WRITE_TIMEOUT_MS,
+      );
     } catch (error) {
       fastify.log.error({ error }, 'Failed to fetch settlements from API Gateway');
       reconciliationRunCounter.inc({ merchant_id: merchantIdLabel, status: RECONCILIATION_STATUS.UPSTREAM_ERROR });
@@ -1339,36 +1328,17 @@ fastify.get<{ Querystring: ReconcileQuery }>('/api/settlements/reconcile/report'
       if (page.length < 500) break;
     }
 
-    // 2. Fetch api-gateway records via HTTP call
+    // 2. Fetch all matching api-gateway records across all pages using x-service-token (#1228)
     const gatewayUrl = env.API_GATEWAY_URL ?? process.env.API_GATEWAY_URL ?? 'http://localhost:3000';
-    const url = new URL(`${gatewayUrl}/api/settlements`);
-    if (merchantId) url.searchParams.append('merchantId', merchantId);
-    if (from) url.searchParams.append('from', from);
-    if (to) url.searchParams.append('to', to);
-
-    const jwtPayload = {
-      sub: 'settlement-engine-reconciler',
-      iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + 60,
-    };
-    const token = signHS256(jwtPayload, env.JWT_SECRET);
-
     let gatewayRecords: any[] = [];
     try {
-      const response = await fetch(url.toString(), {
-        headers: propagateTracingHeaders(request.headers as Record<string, string>, {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        }),
-        signal: AbortSignal.timeout(env.WRITE_TIMEOUT_MS),
-      });
-
-      if (!response.ok) {
-        throw new Error(`API Gateway returned status ${response.status}`);
-      }
-
-      const data = await response.json() as { data: any[] };
-      gatewayRecords = data.data;
+      gatewayRecords = await fetchAllGatewaySettlements(
+        gatewayUrl,
+        { merchantId, from, to },
+        request.headers as Record<string, string>,
+        env.INTER_SERVICE_SECRET,
+        env.WRITE_TIMEOUT_MS,
+      );
     } catch (error) {
       fastify.log.error({ error }, 'Failed to fetch settlements from API Gateway for report');
       return reply.code(504).send(
@@ -1550,14 +1520,8 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
       return reply.code(403).send(createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
     }
 
-    const parsedFeeRule = FeeRule.passthrough().safeParse(merchant.settings);
-    if (!parsedFeeRule.success) {
-      return reply.code(422).send(createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Merchant has no fee configuration'));
-    }
-
-    // Optional daily volume limit check
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    // UTC daily volume limit check (#1229)
+    const todayStart = getUtcDayStart();
     const volumeResult = await prisma.$queryRaw<[{ sum: string | null }]>`
       SELECT COALESCE(SUM(CAST("totalAmount" AS DECIMAL)), 0)::text as sum
       FROM "Settlement"
@@ -1565,25 +1529,11 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
       AND "initiatedAt" >= ${todayStart}
     `;
     const currentDailyTotal = volumeResult?.[0]?.sum ? parseFloat(volumeResult[0].sum) : 0;
-    const requestAmount = parseFloat(d.amount);
-    const dailyLimit = env.DAILY_SETTLEMENT_VOLUME_LIMIT;
-    if (currentDailyTotal + requestAmount > dailyLimit) {
-      return reply.code(429).send(createErrorResponse(
-        ErrorCodes.RATE_LIMITED,
-        'Daily settlement volume limit exceeded',
-        { current: currentDailyTotal, requested: requestAmount, limit: dailyLimit },
-      ));
-    }
 
-    let feeBps = parsedFeeRule.data.feeBps;
-    const settings = parsedFeeRule.data as Record<string, unknown>;
-    const maxFeeBps = settings.maxFeeBps as number | undefined;
-    const maxFeeThreshold = settings.maxFeeThreshold as string | undefined;
-    const webhookUrl = parsedFeeRule.success ? (parsedFeeRule.data as Record<string, unknown>).webhookUrl as string ?? null : null;
-    const webhookHeaders = parsedFeeRule.success ? extractWebhookHeaders(parsedFeeRule.data) : undefined;
+    const webhookUrl = merchantCheck.settings.webhookUrl ?? null;
+    const webhookHeaders = extractWebhookHeaders(merchantCheck.settings);
 
     // Fetch monthly volume for volume-based fee discount (#323).
-    // Redis-cached with a 5-min TTL; falls back to DB query on cache miss.
     const monthlyVolume = await getMonthlyVolume(d.merchantId);
     const discountTiers: DiscountTier[] = env.FEE_DISCOUNT_TIERS ?? [];
 
@@ -1603,7 +1553,9 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
       }
       throw error;
     }
-    const { grossAmount, feeAmount, netAmount, feeSnapshot } = computeResult;
+
+    const feeBps = itemCheck.feeBps;
+    const { grossAmount, feeAmount, netAmount, feeSnapshot } = itemCheck.amounts;
 
     if (feeSnapshot.discountApplied > 0) {
       fastify.log.info({
@@ -1784,29 +1736,15 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
       return rejectBulk(403, createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
     }
 
-    const settings = merchant.settings as {
-      webhookUrl?: string;
-      minSettlementAmount?: string;
-      maxSettlementAmount?: string;
-      dailySettlementLimit?: string;
-      feeSchedules?: FeeScheduleItem[];
-    } | null | undefined;
-
-    const parsedFeeRule = FeeRule.passthrough().safeParse(merchant?.settings);
-    const feeBps = parsedFeeRule.success ? parsedFeeRule.data.feeBps : env.FEES_DEFAULT_BPS;
-    const settings_data = parsedFeeRule.success ? (parsedFeeRule.data as Record<string, unknown>) : {};
-    const maxFeeBps = settings_data.maxFeeBps as number | undefined;
-    const maxFeeThreshold = settings_data.maxFeeThreshold as string | undefined;
-    const webhookUrl = settings_data.webhookUrl as string ?? null;
-    const webhookHeaders = extractWebhookHeaders(settings_data);
+    const webhookUrl = merchantCheck.settings.webhookUrl ?? null;
+    const webhookHeaders = extractWebhookHeaders(merchantCheck.settings);
 
     // Fetch monthly volume for volume-based fee discount (#323).
     const monthlyVolume = await getMonthlyVolume(d.merchantId);
     const discountTiers: DiscountTier[] = env.FEE_DISCOUNT_TIERS ?? [];
 
-    // Fetch current daily total
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    // Fetch current UTC daily total (#1229)
+    const todayStart = getUtcDayStart();
 
     const aggregateResult = await prisma.$queryRaw<[{ sum: string | null }]>`
       SELECT COALESCE(SUM(CAST("totalAmount" AS DECIMAL)), 0)::text as sum
@@ -2312,6 +2250,7 @@ export async function closeTestResources(): Promise<void> {
       ),
     ]);
   };
+  await step('supersededCleanup', () => stopSupersededCleanup?.() ?? Promise.resolve());
   await step('fastify', () => fastify.close());
   await step('metrics', () => new Promise<void>((resolve) => metricsServer.close(() => resolve())));
   await step('worker', () => worker.close());
