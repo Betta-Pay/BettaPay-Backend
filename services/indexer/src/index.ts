@@ -566,9 +566,11 @@ export async function runReplayJob(
             continue;
           }
 
-          const topics = Array.isArray(evt.topic)
-            ? evt.topic.map(String)
-            : [String(evt.topic)];
+          // #1250: raw ScVal topics decoded the same way preparePolledEvent
+          // decodes them for the live poll path -- the prior `evt.topic.map(String)`
+          // produced '[object Object]' for each topic instead of its decoded
+          // string value.
+          const topics = decodeEventTopics(evt.topic);
           const rawValue = evt.value.toXDR("base64");
           const decodedPayload = decodeScVal(evt.value, topics[0]) ?? null;
           const resolvedContractId = evt.contractId
