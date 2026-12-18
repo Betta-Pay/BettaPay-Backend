@@ -1157,7 +1157,7 @@ export async function flushIndexedEvents(
   if (deliverableRecords.length > 0) {
     const subs = await loadWebhookSubscriptions();
     if (subs.length) {
-      const deliveries = records.flatMap((record) =>
+      const deliveries = deliverableRecords.flatMap((record) =>
         subs.map((sub) => ({
           id: `whd_${crypto.randomUUID().replace(/-/g, "")}`,
           indexedEventId: record.id,
