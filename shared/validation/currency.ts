@@ -9,6 +9,7 @@ export type CurrencyCode = z.infer<typeof CurrencyCode>;
 export const ASSET_DECIMALS: Record<string, number> = {
   USDC: 7,
   EURT: 7,
+  XLM: 7,
   NGN: 2,
 };
 

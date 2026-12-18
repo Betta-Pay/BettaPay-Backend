@@ -30,22 +30,22 @@ export interface AssetPrecisionConfig {
 export const ASSET_PRECISION_MAPPINGS: Record<string, AssetPrecisionConfig> = {
   USDC: {
     assetCode: 'USDC',
-    decimals: 7,
+    decimals: ASSET_DECIMALS.USDC,
     roundingMode: 'down',
   },
   EURT: {
     assetCode: 'EURT',
-    decimals: 6,
+    decimals: ASSET_DECIMALS.EURT,
     roundingMode: 'down',
   },
   XLM: {
     assetCode: 'XLM',
-    decimals: 7,
+    decimals: ASSET_DECIMALS.XLM,
     roundingMode: 'down',
   },
   NGN: {
     assetCode: 'NGN',
-    decimals: 2,
+    decimals: ASSET_DECIMALS.NGN,
     roundingMode: 'down',
   },
 };
