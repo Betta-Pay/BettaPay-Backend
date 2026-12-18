@@ -41,7 +41,9 @@ import {
   ErrorCodes,
   createLoggerOptions,
   registerTracing,
-  buildFxEngineHealthResponse,
+  buildHealthResponse,
+  checkRedisPing,
+  HEALTH_CHECK_TIMEOUT_MS,
   readServiceVersion,
   createRedisClient,
   waitForRedis,
@@ -80,12 +82,14 @@ const FALLBACK_RATES: Record<string, number> = {
   USDC: 1545.5,
   EURT: 1680.2,
   NGN: 1.0,
+  XLM: 61.2,
 };
 
 const CURRENCY_DISPLAY_NAMES: Record<string, string> = {
   USDC: "USD Coin",
   EURT: "Euro Tether",
   NGN: "Nigerian Naira",
+  XLM: "Stellar Lumens",
 };
 
 const SUPPORTED_CURRENCIES = Object.keys(FALLBACK_RATES);
@@ -357,6 +361,7 @@ const RATE_FETCH_TIMEOUT_MS = 10_000;
 const ASSET_ID_TO_KEY: Record<string, string> = {
   "usd-coin": "USDC",
   "tether-eurt": "EURT",
+  "stellar": "XLM",
   // NGN is the base currency (rate === 1.0) and not fetched.
 };
 
@@ -370,6 +375,42 @@ let lastRefresh: {
 let lastSuccessfulFetch: number | null = null;
 let lastOverrideAt: number | null = null;
 let fallbackStartTime: number | null = null;
+const FX_FALLBACK_STATE_KEY = "fx:fallback_state";
+
+async function persistFallbackState(): Promise<void> {
+  try {
+    await redis.set(
+      FX_FALLBACK_STATE_KEY,
+      JSON.stringify({ lastSuccessfulFetch, fallbackStartTime }),
+      "EX",
+      86400,
+    );
+  } catch {
+    // Non-fatal: in-memory fallback state remains available
+  }
+}
+
+async function readSharedFallbackState(): Promise<{
+  lastSuccessfulFetch: number | null;
+  fallbackStartTime: number | null;
+}> {
+  try {
+    const raw = await redis.get(FX_FALLBACK_STATE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        lastSuccessfulFetch?: number | null;
+        fallbackStartTime?: number | null;
+      };
+      return {
+        lastSuccessfulFetch: parsed.lastSuccessfulFetch ?? lastSuccessfulFetch,
+        fallbackStartTime: parsed.fallbackStartTime ?? fallbackStartTime,
+      };
+    }
+  } catch {
+    // Redis unavailable — use local state
+  }
+  return { lastSuccessfulFetch, fallbackStartTime };
+}
 
 const fxFallbackEventsTotal = new promClient.Counter({
   name: "fx_fallback_events_total",
@@ -419,6 +460,51 @@ function getCircuitBreakerState(cooldownMs: number): CircuitBreakerState {
   return circuitBreakers.getState(RATES_ROUTE, cooldownMs);
 }
 
+async function fetchFromBackupProvider(): Promise<Record<string, number> | null> {
+  if (!env.BACKUP_RATES_API_URL) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), RATE_FETCH_TIMEOUT_MS);
+  const startedAt = Date.now();
+
+  try {
+    const res = await fetch(env.BACKUP_RATES_API_URL, {
+      signal: controller.signal,
+      headers: env.BACKUP_RATES_API_KEY ? { "X-API-Key": env.BACKUP_RATES_API_KEY } : undefined,
+    });
+
+    if (!res.ok) {
+      fastify.log.warn({ status: res.status, url: env.BACKUP_RATES_API_URL }, 'Backup rates API error');
+      return null;
+    }
+
+    const body = (await res.json()) as Record<string, Record<string, number>>;
+    const fetched: Record<string, number> = {};
+
+    for (const [assetId, byVs] of Object.entries(body)) {
+      const key = ASSET_ID_TO_KEY[assetId];
+      if (!key) continue;
+      const value = byVs?.ngn;
+      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
+      fetched[key] = value;
+    }
+
+    if (Object.keys(fetched).length === 0) {
+      fastify.log.warn({ body }, 'Backup rates API response had no recognised assets');
+      return null;
+    }
+
+    fastify.log.info({ assets: Object.keys(fetched) }, 'Successfully fetched rates from backup provider');
+    return fetched;
+  } catch (err) {
+    const e = err as Error;
+    fastify.log.warn({ err: e.message }, 'Backup rates fetch failed');
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function fetchBaseRates(): Promise<Record<string, number> | null> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), RATE_FETCH_TIMEOUT_MS);
@@ -442,6 +528,21 @@ async function fetchBaseRates(): Promise<Record<string, number> | null> {
     if (!res.ok) {
       const msg = `RATES_API_URL responded ${res.status} ${res.statusText}`;
       fastify.log.warn({ status: res.status, url: env.RATES_API_URL }, msg);
+
+      // Try backup provider on primary failure
+      const backupResult = await fetchFromBackupProvider();
+      if (backupResult) {
+        lastRefresh = {
+          at: Date.now(),
+          ok: true,
+          durationMs: Date.now() - startedAt,
+        };
+        lastSuccessfulFetch = Date.now();
+        fallbackStartTime = null;
+        fallbackTracker.recordLive();
+        return backupResult;
+      }
+
       lastRefresh = {
         at: Date.now(),
         ok: false,
@@ -479,6 +580,21 @@ async function fetchBaseRates(): Promise<Record<string, number> | null> {
     if (Object.keys(fetched).length === 0) {
       const msg = "RATES_API_URL response had no recognised assets";
       fastify.log.warn({ body }, msg);
+
+      // Try backup provider if primary returned no assets
+      const backupResult = await fetchFromBackupProvider();
+      if (backupResult) {
+        lastRefresh = {
+          at: Date.now(),
+          ok: true,
+          durationMs: Date.now() - startedAt,
+        };
+        lastSuccessfulFetch = Date.now();
+        fallbackStartTime = null;
+        fallbackTracker.recordLive();
+        return backupResult;
+      }
+
       lastRefresh = {
         at: Date.now(),
         ok: false,
@@ -495,6 +611,7 @@ async function fetchBaseRates(): Promise<Record<string, number> | null> {
     lastSuccessfulFetch = Date.now();
     fallbackStartTime = null;
     fallbackTracker.recordLive();
+    void persistFallbackState();
     return fetched;
   } catch (err) {
     const e = err as Error;
@@ -503,6 +620,21 @@ async function fetchBaseRates(): Promise<Record<string, number> | null> {
         ? "RATES_API_URL fetch timed out"
         : `RATES_API_URL fetch failed: ${e.message}`;
     fastify.log.warn({ err: e.message }, msg);
+
+    // Try backup provider on primary error
+    const backupResult = await fetchFromBackupProvider();
+    if (backupResult) {
+      lastRefresh = {
+        at: Date.now(),
+        ok: true,
+        durationMs: Date.now() - startedAt,
+      };
+      lastSuccessfulFetch = Date.now();
+      fallbackStartTime = null;
+      fallbackTracker.recordLive();
+      return backupResult;
+    }
+
     lastRefresh = {
       at: Date.now(),
       ok: false,
@@ -639,6 +771,7 @@ async function refreshTick(): Promise<void> {
           if (fallbackStartTime === null) {
             fallbackStartTime = Date.now();
             fastify.log.warn("Entering fallback FX rate mode");
+            void persistFallbackState();
           }
           fallbackTracker.recordFallback();
         }
@@ -687,6 +820,7 @@ async function refreshTick(): Promise<void> {
       if (fallbackStartTime === null) {
         fallbackStartTime = Date.now();
         fastify.log.warn("Entering fallback FX rate mode");
+        void persistFallbackState();
       }
       fallbackTracker.recordFallback();
     }
@@ -1107,13 +1241,31 @@ auditRouteAuthPolicy(fastify);
 // 200/min bucket. Exempt so a traffic spike on another route cannot 429 the
 // liveness probe and get the service killed.
 fastify.get("/api/health", { config: { rateLimit: false } }, async (_request, reply) => {
-  const health = await buildFxEngineHealthResponse({
-    pingRedis: () => redis.ping(),
-    redisHealthState,
-    ratesApiUrl: env.RATES_API_URL,
-    startTime,
+  const [redisDep, sharedFallback] = await Promise.all([
+    checkRedisPing(() => redis.ping(), HEALTH_CHECK_TIMEOUT_MS, redisHealthState),
+    readSharedFallbackState(),
+  ]);
+
+  // Build health response from cached rate freshness + Redis state without
+  // pinging external RATES_API_URL (CoinGecko) on every health probe (#1218).
+  const health = buildHealthResponse({
     service: "fx-engine",
     version: SERVICE_VERSION,
+    startTime,
+    dependencies: [redisDep],
+    upstream: [
+      {
+        name: "rates-api",
+        status: "connected",
+        details: {
+          lastSuccessfulFetch: sharedFallback.lastSuccessfulFetch
+            ? new Date(sharedFallback.lastSuccessfulFetch).toISOString()
+            : null,
+          fallbackActive: sharedFallback.fallbackStartTime !== null,
+        },
+      },
+    ],
+    criticalDependencyNames: ["redis"],
   });
 
   // Per-pair rate feed freshness (TTL-based status)
@@ -1177,8 +1329,8 @@ fastify.get("/api/health", { config: { rateLimit: false } }, async (_request, re
   const ONE_HOUR_MS = 60 * 60 * 1000;
   let fallbackExceeded = false;
   if (
-    fallbackStartTime !== null &&
-    Date.now() - fallbackStartTime > ONE_HOUR_MS
+    sharedFallback.fallbackStartTime !== null &&
+    Date.now() - sharedFallback.fallbackStartTime > ONE_HOUR_MS
   ) {
     fallbackExceeded = true;
     if (health.status !== "unhealthy") {
@@ -1742,19 +1894,93 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
       },
     },
   },
-  createVerifyQuoteHandler({
-    nodeEnv: env.NODE_ENV,
-    redis,
-    log: fastify.log,
-    quoteKeyPrefix: QUOTE_KEY_PREFIX,
-    quoteTtlMs: QUOTE_TTL_MS,
-    quoteMinAgeMs: env.QUOTE_MIN_AGE_MS,
-    quoteMaxLifetimeMs: env.QUOTE_MAX_LIFETIME_MS,
-    defaultSlippageBps: env.DEFAULT_SLIPPAGE_BPS,
-    getCurrentRate: getOrComputeRate,
-    isFallbackActive: () => fallbackStartTime !== null,
-    getFallbackBatchId: (currency) => cache.batchIds[currency] ?? "",
-  }),
+  async (request, reply) => {
+    let body: z.infer<typeof VerifyQuoteBody>;
+    try {
+      body = VerifyQuoteBody.parse(request.body);
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return reply
+          .code(400)
+          .send(
+            createErrorResponse(
+              ErrorCodes.INVALID_QUERY,
+              "Invalid request body",
+              err.errors,
+            ),
+          );
+      }
+      throw err;
+    }
+
+    const raw = await redis.get(`${QUOTE_KEY_PREFIX}${body.quoteId}`);
+    if (!raw) {
+      return reply
+        .code(404)
+        .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Quote not found"));
+    }
+
+    const stored = JSON.parse(raw) as StoredQuote;
+    const now = Date.now();
+
+    // Quote age validation
+    const createdAt = stored.expiresAt - QUOTE_TTL_MS;
+    const quoteAge = now - createdAt;
+    if (quoteAge < env.QUOTE_MIN_AGE_MS) {
+      return reply
+        .code(400)
+        .send(createErrorResponse(ErrorCodes.QUOTE_TOO_YOUNG, "Quote too young"));
+    }
+    if (quoteAge > env.QUOTE_MAX_LIFETIME_MS) {
+      return reply
+        .code(400)
+        .send(createErrorResponse(ErrorCodes.QUOTE_TOO_OLD, "Quote too old"));
+    }
+
+    const currentRate = getOrComputeRate(stored.from, stored.to);
+    const slippageBps = stored.slippageBps ?? env.DEFAULT_SLIPPAGE_BPS;
+    const rateBatchId = cache.batchIds[stored.from] ?? '';
+    const quotedRate = stored.unroundedRate ?? parseFloat(stored.rate);
+
+    // Validate expiry first (required in both live and fallback modes)
+    if (now > stored.expiresAt) {
+      return {
+        valid: false,
+        stale: true,
+        quoteId: stored.quoteId,
+        fallbackAccepted: fallbackStartTime !== null,
+        from: stored.from,
+        to: stored.to,
+        rate: stored.rate,
+        currentRate: currentRate.toFixed(8),
+        slippageBps,
+        slippageLimit: (slippageBps / 10_000).toFixed(4),
+        expiresAt:     new Date(stored.expiresAt).toISOString(),
+        rateBatchId,
+      };
+    }
+
+    // Validate rate drift in both live and fallback modes
+    // Admin overrides should be respected even in fallback
+    const deviation =
+      (Math.abs(currentRate - quotedRate) / quotedRate) * 10000;
+    const valid = deviation <= slippageBps;
+
+    return {
+      valid,
+      stale: !valid,
+      quoteId: stored.quoteId,
+      fallbackAccepted: fallbackStartTime !== null,
+      from: stored.from,
+      to: stored.to,
+      rate: stored.rate,
+      currentRate: currentRate.toFixed(8),
+      slippageBps,
+      slippageLimit: (slippageBps / 10_000).toFixed(4),
+      expiresAt:     new Date(stored.expiresAt).toISOString(),
+      rateBatchId,
+    };
+  },
 );
 
 // ── Start ──────────────────────────────────────────────────────────────────

@@ -1,3 +1,9 @@
+import { redactReconcileLog } from './reconcile-redaction.js';
+import {
+  computeSettlementPayloadHash,
+  idempotencyHashKey,
+  settlementPayloadHash,
+} from './settlement-idempotency.js';
 /**
  * Settlement Engine — BettaPay Backend
  *
@@ -27,8 +33,14 @@ import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import * as promClient from 'prom-client';
 import * as crypto from 'crypto';
-import { Queue, Worker, type BulkJobOptions, type Job } from 'bullmq';
+import { Queue, Worker, UnrecoverableError, type BulkJobOptions, type Job } from 'bullmq';
 import { PrismaClient } from '@prisma/client';
+import { StrKey } from '@stellar/stellar-sdk';
+import {
+  executeSorobanSettlement,
+  SorobanSettlementError,
+  type ExecuteSorobanSettlementParams,
+} from '@bettapay/stellar-utils';
 import pg from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import BigNumber from 'bignumber.js';
@@ -40,13 +52,21 @@ import {
 } from './settlement-amounts.js';
 import type {
   DiscountTier,
+  FeeAuditSnapshot,
   ReconcileDiffResult,
   ReconcileRecordLike,
 } from './settlement-amounts.js';
-import { buildSettlementWebhookData } from './webhook-payload.js';
+import { buildSettlementWebhookData, resolveSettlementSigningSecret } from './webhook-payload.js';
+import {
+  buildSettlementIdempotencyKey,
+  buildBulkIdempotencyKey,
+  buildBulkResponseIdempotencyKey,
+  compensateBulkQueueFailure,
+} from './settlement-idempotency.js';
 import {
   createSettlementWithUniqueGuard,
   updateSettlementWithOptimisticLock,
+  transitionSettlementStatus,
   VersionConflictError,
 } from './prisma-adapter.js';
 import {
@@ -61,6 +81,7 @@ import {
   getActiveCount,
 } from './redis-semaphore.js';
 import { closeWorkerWithTimeout, trackActiveJob } from './worker-shutdown.js';
+import { createShutdownCleanup } from './shutdown-cleanup.js';
 import { validateTimeoutConstants } from './timeout-constants.js';
 import { getMerchantMaxConcurrency } from './settlement-properties.js';
 
@@ -70,22 +91,31 @@ import { getMerchantMaxConcurrency } from './settlement-properties.js';
  * log aggregators never store payment-level PII.
  */
 function redactReconcileLog<T extends Record<string, unknown>>(obj: T): T {
-  const out = { ...obj } as Record<string, unknown>;
-  for (const key of Object.keys(out)) {
-    const lk = key.toLowerCase();
-    if (lk.includes('merchantid') || lk.includes('merchant_id') || lk.includes('accountid')) {
-      const v = out[key];
-      // Keep a stable prefix for cross-entry correlation without exposing the full id.
-      out[key] = typeof v === 'string' ? `${v.slice(0, 4)}***` : '[REDACTED]';
-    } else if (
-      lk.includes('amount') || lk.includes('diff') || lk.includes('gross') ||
-      lk.includes('fee') || lk.includes('net')
-    ) {
-      out[key] = '[REDACTED]';
+  const seen = new WeakMap<object, unknown>();
+  const visit = (value: unknown): unknown => {
+    if (value === null || typeof value !== 'object') return value;
+    if (seen.has(value)) return seen.get(value);
+    const result: Record<string, unknown> | unknown[] = Array.isArray(value) ? [] : {};
+    seen.set(value, result);
+    if (Array.isArray(value)) {
+      for (const item of value) (result as unknown[]).push(visit(item));
+    } else {
+      for (const [key, child] of Object.entries(value)) {
+        const lk = key.toLowerCase();
+        if (lk.includes('merchantid') || lk.includes('merchant_id') || lk.includes('accountid')) {
+          (result as Record<string, unknown>)[key] = typeof child === 'string' ? `${child.slice(0, 4)}***` : '[REDACTED]';
+        } else if (['amount', 'diff', 'gross', 'fee', 'net'].some((token) => lk.includes(token))) {
+          (result as Record<string, unknown>)[key] = '[REDACTED]';
+        } else {
+          (result as Record<string, unknown>)[key] = visit(child);
+        }
+      }
     }
-  }
-  return out as T;
+    return result;
+  };
+  return visit(obj) as T;
 }
+
 import { startSettlementReaper } from './settlement-reaper.js';
 import { runSettlementBatching } from './settlement-batch-processor.js';
 import {
@@ -159,36 +189,9 @@ export function validateTransition(current: string, next: string) {
   }
 }
 
-const prisma = prismaBase.$extends({
-  query: {
-    settlement: {
-      async update({ args, query }) {
-        if (args.data.status) {
-          const current = await prismaBase.settlement.findUnique({
-            where: args.where,
-            select: { status: true },
-          });
-          if (current) {
-            validateTransition(current.status, args.data.status as string);
-          }
-        }
-        return query(args);
-      },
-      async updateMany({ args, query }) {
-        if (args.data.status) {
-          const records = await prismaBase.settlement.findMany({
-            where: args.where,
-            select: { id: true, status: true },
-          });
-          for (const record of records) {
-            validateTransition(record.status, args.data.status as string);
-          }
-        }
-        return query(args);
-      },
-    },
-  },
-}) as unknown as typeof prismaBase;
+// Status transitions are enforced atomically in the UPDATE's WHERE clause by
+// transitionSettlementStatus (prisma-adapter.ts), not by a read-then-write hook.
+const prisma = prismaBase;
 
 // Merchant cache: avoids repeated DB reads for the same merchant during
 // a single settlement creation request (#741).
@@ -226,16 +229,19 @@ const redis = createRedisClient(env.REDIS_URL, fastify.log, {
   shared: true,
   healthState: redisHealthState,
 });
+merchantCache.attachRedis(redis);
 
-// Placeholder for settlement reaper stop function (defined later)
-let stopReaper = () => {};
+// Placeholder for settlement reaper stop function (defined during start())
+let stopReaper: (() => Promise<void>) | null = null;
 
 fastify.addHook('onClose', async () => {
   // Stop settlement reaper before closing
-  try {
-    stopReaper();
-  } catch (err) {
-    fastify.log.error({ err }, 'Error stopping settlement reaper');
+  if (stopReaper) {
+    try {
+      await stopReaper();
+    } catch (err) {
+      fastify.log.error({ err }, 'Error stopping settlement reaper');
+    }
   }
   await redis.quit().catch(() => {});
 });
@@ -444,6 +450,12 @@ function withJobTimeout<T>(
   });
 }
 
+export const sorobanExecutor: {
+  execute: (params: ExecuteSorobanSettlementParams) => Promise<{ txHash: string }>;
+} = {
+  execute: executeSorobanSettlement,
+};
+
 export const baseSettlementProcessor = async (job: Job): Promise<void> => {
   const settlementId = job.data.id;
   const merchantId = job.data.merchantId;
@@ -527,49 +539,84 @@ export const baseSettlementProcessor = async (job: Job): Promise<void> => {
 
   try {
     // Transition to processing first
-    await prisma.settlement.update({
-      where: { id: settlementId },
-      data: { status: 'processing' },
-    });
+    await transitionSettlementStatus(prisma, settlementId, 'processing');
 
     // In a real app this interacts with Soroban; here we mark completed.
-    const updatedSettlement = await prisma.settlement.update({
-      where: { id: settlementId },
-      data: { status: 'completed', completedAt: new Date() },
+    const updatedSettlement = await transitionSettlementStatus(prisma, settlementId, 'completed', {
+      completedAt: new Date(),
     });
 
-    log.info({ settlementId }, 'Settlement completed in database');
+    log.info({ settlementId, txHash }, 'Settlement completed in database');
 
     if (updatedSettlement.webhookUrl) {
       const eventId = `settlement:${updatedSettlement.id}:completed`;
+      const [merchantForWebhook, subscriptionForWebhook] = await Promise.all([
+        prisma.merchant.findUnique({ where: { id: updatedSettlement.merchantId } }).catch(() => null),
+        typeof prisma.webhookSubscription?.findFirst === 'function'
+          ? prisma.webhookSubscription
+              .findFirst({
+                where: {
+                  merchantId: updatedSettlement.merchantId,
+                  url: updatedSettlement.webhookUrl,
+                },
+              })
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const signingSecret = resolveSettlementSigningSecret(
+        merchantForWebhook,
+        subscriptionForWebhook,
+      );
       await webhookQueue.add('deliver', {
         eventId,
         url: updatedSettlement.webhookUrl,
         event: { event: 'settlement.completed', data: buildSettlementWebhookData(updatedSettlement) },
         headers: extractWebhookHeaders({ webhookHeaders: updatedSettlement.webhookHeaders }),
+        signingSecret,
         traceId: job.data.traceId,
       });
     }
   } catch (error) {
     log.error({ error, settlementId }, 'Settlement processing failed');
 
-    const updatedSettlement = await prisma.settlement.update({
-      where: { id: settlementId },
-      data: { status: 'failed', completedAt: new Date() },
+    const updatedSettlement = await transitionSettlementStatus(prisma, settlementId, 'failed', {
+      completedAt: new Date(),
     }).catch(() => null);
 
     if (updatedSettlement?.webhookUrl) {
       // Best-effort enqueue — don't let a queue error mask the original failure.
       const eventId = `settlement:${updatedSettlement.id}:failed`;
+      const [merchantForWebhook, subscriptionForWebhook] = await Promise.all([
+        prisma.merchant.findUnique({ where: { id: updatedSettlement.merchantId } }).catch(() => null),
+        typeof prisma.webhookSubscription?.findFirst === 'function'
+          ? prisma.webhookSubscription
+              .findFirst({
+                where: {
+                  merchantId: updatedSettlement.merchantId,
+                  url: updatedSettlement.webhookUrl,
+                },
+              })
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const signingSecret = resolveSettlementSigningSecret(
+        merchantForWebhook,
+        subscriptionForWebhook,
+      );
       await webhookQueue.add('deliver', {
         eventId,
         url: updatedSettlement.webhookUrl,
         traceId: job.data.traceId,
         event: { event: 'settlement.failed', data: buildSettlementWebhookData(updatedSettlement) },
         headers: extractWebhookHeaders({ webhookHeaders: updatedSettlement.webhookHeaders }),
+        signingSecret,
       }).catch((err: unknown) => {
         log.error({ err, settlementId }, 'Failed to enqueue failure webhook');
       });
+    }
+
+    if (error instanceof SorobanSettlementError && !error.retryable) {
+      throw new UnrecoverableError(error.message);
     }
 
     throw error;
@@ -612,6 +659,13 @@ export function assertRetryLimit(retryCount: number, maxRetries = MAX_SETTLEMENT
   }
 }
 
+/** True when a merchant is suspended or soft-deleted and must not get payouts. */
+export function isMerchantBlocked(
+  merchant: { status?: string | null; deletedAt?: Date | string | null } | null | undefined,
+): boolean {
+  return !!merchant && (merchant.status === 'suspended' || merchant.deletedAt != null);
+}
+
 async function getSettlementRetryCount(settlementId: string): Promise<number> {
   const visited = new Set<string>();
   let currentId = settlementId;
@@ -647,9 +701,6 @@ async function getSettlementRetryCount(settlementId: string): Promise<number> {
 }
 
 const getActiveSettlementJob = trackActiveJob(worker);
-
-// Start settlement reaper (#496) to recover stuck processing settlements
-stopReaper = startSettlementReaper(prisma, settlementQueue, fastify.log);
 
 worker.on('failed', async (job, err) => {
   if (job) {
@@ -695,7 +746,7 @@ domainWorker.on('error', (err) => {
 
 fastify.get('/api/health', { config: { rateLimit: false } }, async (_request, reply) => {
   const health = await buildSettlementEngineHealthResponse({
-    queryDatabase: () => prisma.$queryRaw`SELECT 1, NOW() AS "serverVersion"`,
+    queryDatabase: () => prisma.$queryRaw`SELECT version() AS "serverVersion"`,
     pingRedis: () => redis.ping(),
     redisHealthState,
     getQueueJobCounts: () => settlementQueue.getJobCounts(),
@@ -708,7 +759,10 @@ fastify.get('/api/health', { config: { rateLimit: false } }, async (_request, re
   return reply.code(statusCode).send(health);
 });
 
-fastify.get('/api/settlements', async (request, reply): Promise<PaginatedResponse<SettlementRecord>> => {
+fastify.get(
+  '/api/settlements',
+  { preValidation: [fastify.serviceAuth] },
+  async (request, reply): Promise<PaginatedResponse<SettlementRecord>> => {
   const { page, limit, status, from, to, includeDeleted } = SettlementListQuery.parse(request.query ?? {});
   const where: any = {};
   if (status) where.status = status;
@@ -740,6 +794,7 @@ fastify.get('/api/settlements', async (request, reply): Promise<PaginatedRespons
 
 fastify.post<{ Params: { id: string } }>(
   '/api/settlements/:id/retry',
+  { preValidation: [fastify.serviceAuth] },
   async (request, reply) => {
     const { id } = request.params;
 
@@ -761,6 +816,11 @@ fastify.post<{ Params: { id: string } }>(
       ));
     }
 
+    const retryMerchant = await prisma.merchant.findUnique({ where: { id: original.merchantId } });
+    if (isMerchantBlocked(retryMerchant)) {
+      return reply.code(403).send(createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
+    }
+
     const totalRetries = await getSettlementRetryCount(id);
 
     try {
@@ -777,33 +837,47 @@ fastify.post<{ Params: { id: string } }>(
     const newSettlementId = 'set_' + crypto.randomUUID().replace(/-/g, '');
     const traceId = crypto.randomUUID();
 
-    const newSettlement = await prisma.settlement.create({
-      data: {
-        id: newSettlementId,
-        merchantId: original.merchantId,
-        totalAmount: original.totalAmount,
-        grossAmount: original.grossAmount,
-        feeAmount: original.feeAmount,
-        netAmount: original.netAmount,
-        feeBps: original.feeBps,
-        asset: original.asset,
-        status: 'pending',
-        webhookUrl: original.webhookUrl,
-        webhookHeaders: (original.webhookHeaders ?? undefined) as any,
-        feeSnapshot: (original.feeSnapshot ?? undefined) as any,
-      },
-    });
-
-    // Mark original as superseded using an optimistic lock so concurrent
-    // retries cannot overwrite each other's chain link (#543).
+    // Create the retry settlement and link the original to it in a single
+    // transaction. The parent update uses an optimistic lock so concurrent
+    // retries cannot overwrite each other's chain link (#543); if it loses the
+    // race, the transaction rolls back and no orphaned settlement row is left
+    // behind to be processed.
+    let newSettlement: SettlementRecord;
     try {
-      await updateSettlementWithOptimisticLock(prisma, {
-        id,
-        expectedVersion: original.version,
-        data: { supersededById: newSettlementId },
+      newSettlement = await prisma.$transaction(async (tx) => {
+        const created = await tx.settlement.create({
+          data: {
+            id: newSettlementId,
+            merchantId: original.merchantId,
+            totalAmount: original.totalAmount,
+            grossAmount: original.grossAmount,
+            feeAmount: original.feeAmount,
+            netAmount: original.netAmount,
+            feeBps: original.feeBps,
+            asset: original.asset,
+            status: 'pending',
+            webhookUrl: original.webhookUrl,
+            webhookHeaders: (original.webhookHeaders ?? undefined) as any,
+            feeSnapshot: (original.feeSnapshot ?? undefined) as any,
+          },
+        });
+
+        await updateSettlementWithOptimisticLock(tx, {
+          id,
+          expectedVersion: original.version,
+          data: { supersededById: newSettlementId },
+        });
+
+        return created;
       });
     } catch (err) {
       if (err instanceof VersionConflictError) {
+        // Clean up orphaned newSettlement on version conflict (#1028)
+        try {
+          await prisma.settlement.delete({ where: { id: newSettlementId } });
+        } catch (cleanupErr) {
+          fastify.log.error({ err: cleanupErr, settlementId: newSettlementId }, 'Failed to clean up orphaned retry settlement');
+        }
         return reply.code(409).send(createErrorResponse(
           ErrorCodes.CONCURRENCY_EXCEEDED,
           'Settlement was modified concurrently; please retry',
@@ -877,7 +951,7 @@ export { computeReconciliationDiff, type ReconcileDiffResult, type ReconcileReco
  * between local (engine) and gateway records, returning per-field mismatches.
  * Capped at 100 diffs; a `truncated` flag indicates if more exist.
  */
-fastify.get<{ Querystring: ReconcileQuery }>('/api/settlements/reconcile', async (request, reply) => {
+fastify.get<{ Querystring: ReconcileQuery }>('/api/settlements/reconcile', { preValidation: [fastify.serviceAuth] }, async (request, reply) => {
   const merchantIdLabel = request.query.merchantId || 'all';
   
   try {
@@ -1217,7 +1291,7 @@ fastify.get<{ Querystring: ReconcileQuery }>('/api/settlements/reconcile', async
 // ── Reconciliation Report Endpoint (#490) ──────────────────────────────────────
 // Returns a summary of reconciliation status without full detail records.
 // Useful for monitoring dashboards and alerts.
-fastify.get<{ Querystring: ReconcileQuery }>('/api/settlements/reconcile/report', async (request, reply) => {
+fastify.get<{ Querystring: ReconcileQuery }>('/api/settlements/reconcile/report', { preValidation: [fastify.serviceAuth] }, async (request, reply) => {
   const merchantIdLabel = request.query.merchantId || 'all';
   
   try {
@@ -1438,6 +1512,7 @@ fastify.get<{ Querystring: ReconcileQuery }>('/api/settlements/reconcile/report'
 fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
   '/api/settlements',
   {
+    preValidation: [fastify.serviceAuth],
     config: {
       rateLimit: {
         max: 60,
@@ -1468,10 +1543,10 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
     if (!merchant) {
       return reply.code(404).send(createErrorResponse(ErrorCodes.NOT_FOUND, 'Merchant not found'));
     }
-    if (merchant.deletedAt) {
-      return reply.code(422).send(createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Merchant is deleted'));
+    if (isMerchantBlocked(merchant)) {
+      return reply.code(403).send(createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
     }
-    if (merchant.kycStatus === 'rejected') {
+    if ((merchant as { status?: string }).status === 'suspended' || merchant.kycStatus === 'rejected') {
       return reply.code(403).send(createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
     }
 
@@ -1519,6 +1594,8 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
         feeBps,
         monthlyVolume,
         discountTiers,
+        d.asset,
+        { maxFeeBps, maxFeeThreshold },
       );
     } catch (error) {
       if (error instanceof SettlementAmountError) {
@@ -1540,25 +1617,46 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
 
     const rawIdempotencyKey = request.headers['idempotency-key'];
     const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
+    const scopedIdempotencyKey = idempotencyKey
+      ? buildSettlementIdempotencyKey(d.merchantId, idempotencyKey)
+      : undefined;
 
     const settlementId = 'set_' + crypto.randomUUID().replace(/-/g, '');
 
-    if (idempotencyKey) {
+    const payloadHash = idempotencyKey
+      ? computeSettlementPayloadHash({ merchantId: d.merchantId, amount: d.amount, asset: d.asset })
+      : null;
+    const payloadMismatch = () =>
+      reply.code(409).send(createErrorResponse(
+        'IDEMPOTENCY_PAYLOAD_MISMATCH',
+        'Idempotency-Key was already used with different request parameters',
+      ));
+
+    if (idempotencyKey && payloadHash) {
       let claimed: string | null = null;
       try {
         claimed = await redis.set(`idempotency:${idempotencyKey}`, settlementId, 'EX', 86400, 'NX');
+        if (claimed !== null) {
+          // Store the canonical payload hash alongside the idempotency record.
+          await redis.set(idempotencyHashKey(idempotencyKey), payloadHash, 'EX', 86400).catch(() => undefined);
+        }
       } catch {
         // Redis unavailable — fall through to DB @unique constraint
       }
 
       if (claimed === null) {
         // Another request atomically claimed this idempotency key first
-        const existingId = await redis.get(`idempotency:${idempotencyKey}`).catch(() => null);
+        const existingId = await redis.get(scopedIdempotencyKey).catch(() => null);
         if (existingId) {
           const existingSettlement = await prisma.settlement.findUnique({
             where: { id: existingId },
           });
           if (existingSettlement) {
+            // Prefer the stored hash; fall back to the persisted settlement
+            // when it is missing (e.g. Redis evicted it).
+            const storedHash = await redis.get(idempotencyHashKey(idempotencyKey)).catch(() => null);
+            const originalHash = storedHash ?? settlementPayloadHash(existingSettlement);
+            if (originalHash !== payloadHash) return payloadMismatch();
             return reply.code(200).send({ data: existingSettlement });
           }
         }
@@ -1578,9 +1676,16 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
       webhookUrl,
       webhookHeaders: webhookHeaders as any,
       feeSnapshot: feeSnapshot as any,
-      idempotencyKey: idempotencyKey ?? undefined,
-      idempotencyKeyExpiresAt: idempotencyKey ? new Date(Date.now() + 86400_000) : undefined,
+      idempotencyKey: scopedIdempotencyKey,
+      idempotencyKeyExpiresAt: scopedIdempotencyKey ? new Date(Date.now() + 86400_000) : undefined,
     });
+
+    // The DB unique guard returned a pre-existing settlement for this key
+    // (Redis was unavailable or lost the claim): verify it is a true replay.
+    if (idempotencyKey && payloadHash && settlement.id !== settlementId) {
+      if (settlementPayloadHash(settlement) !== payloadHash) return payloadMismatch();
+      return reply.code(200).send({ data: settlement });
+    }
 
     const traceId = (request as unknown as { traceId?: string }).traceId;
 
@@ -1613,18 +1718,38 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
 
     const rawIdempotencyKey = request.headers['idempotency-key'];
     const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
+    const bulkIdempotencyKey = idempotencyKey
+      ? buildBulkIdempotencyKey(d.merchantId, idempotencyKey)
+      : null;
+    const bulkResponseKey = idempotencyKey
+      ? buildBulkResponseIdempotencyKey(d.merchantId, idempotencyKey)
+      : null;
     const payloadHash = idempotencyKey ? crypto.createHash('sha256').update(JSON.stringify(d)).digest('hex') : null;
+
+    // True once THIS request holds the idempotency lock, so a 4xx rejection can
+    // release it and let the caller retry the corrected request immediately.
+    let idempotencyLockHeld = false;
+    const rejectBulk = async (statusCode: number, payload: unknown) => {
+      if (idempotencyKey && idempotencyLockHeld) {
+        idempotencyLockHeld = false;
+        await redis.del(`idempotency:bulk:${idempotencyKey}`).catch((err) => {
+          request.log.error({ err }, 'Redis error releasing bulk idempotency lock');
+        });
+      }
+      return reply.code(statusCode).send(payload);
+    };
 
     if (idempotencyKey && payloadHash) {
       try {
         const claimed = await redis.set(`idempotency:bulk:${idempotencyKey}`, payloadHash, 'EX', 86400, 'NX');
+        idempotencyLockHeld = claimed !== null;
         if (claimed === null) {
-          const existingHash = await redis.get(`idempotency:bulk:${idempotencyKey}`);
+          const existingHash = await redis.get(bulkIdempotencyKey);
           if (existingHash && existingHash !== payloadHash) {
             return reply.code(409).send(createErrorResponse('IDEMPOTENCY_PAYLOAD_MISMATCH', 'Idempotency key already used with a different payload'));
           }
 
-          const existingResponse = await redis.get(`idempotency:bulk_res:${idempotencyKey}`);
+          const existingResponse = await redis.get(bulkResponseKey);
           if (existingResponse) {
             return reply.code(200).send(JSON.parse(existingResponse));
           }
@@ -1637,11 +1762,11 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
     }
 
     if (d.settlements.length === 0) {
-      return reply.code(400).send(createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Batch must contain at least one settlement'));
+      return rejectBulk(400, createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Batch must contain at least one settlement'));
     }
 
     if (d.settlements.length > 100) {
-      return reply.code(400).send(createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Batch size exceeds maximum limit of 100 settlements'));
+      return rejectBulk(400, createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Batch size exceeds maximum limit of 100 settlements'));
     }
 
     const merchant = await getCachedMerchant(
@@ -1650,13 +1775,13 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
       (id) => prisma.merchant.findUnique({ where: { id } }),
     );
     if (!merchant) {
-      return reply.code(404).send(createErrorResponse(ErrorCodes.NOT_FOUND, 'Merchant not found'));
+      return rejectBulk(404, createErrorResponse(ErrorCodes.NOT_FOUND, 'Merchant not found'));
     }
-    if (merchant.deletedAt) {
-      return reply.code(422).send(createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Merchant is deleted'));
+    if (isMerchantBlocked(merchant)) {
+      return rejectBulk(403, createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
     }
     if (merchant.kycStatus === 'rejected') {
-      return reply.code(403).send(createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
+      return rejectBulk(403, createErrorResponse("MERCHANT_SUSPENDED", 'Merchant is suspended'));
     }
 
     const settings = merchant.settings as {
@@ -1690,25 +1815,27 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
       AND "initiatedAt" >= ${todayStart}
     `;
 
-    const currentDailyTotal = aggregateResult?.[0]?.sum ? parseFloat(aggregateResult[0].sum) : 0;
+    // Exact decimal math for limit checks — floats lose precision on large or
+    // high-scale amounts (e.g. 0.1 + 0.2, 7-decimal Stellar amounts).
+    const currentDailyTotal = new BigNumber(aggregateResult?.[0]?.sum ?? 0);
 
-    let runningBatchTotal = 0;
-    const validItems: Array<{ amount: string; asset: string; id: string; grossAmount: string; feeAmount: string; netAmount: string; feeBps: number }> = [];
+    let runningBatchTotal = new BigNumber(0);
+    const validItems: Array<{ amount: string; asset: string; id: string; grossAmount: string; feeAmount: string; netAmount: string; feeBps: number; feeSnapshot: FeeAuditSnapshot }> = [];
     const errors: Array<{ index: number; reason: string }> = [];
 
     for (let i = 0; i < d.settlements.length; i++) {
       const item = d.settlements[i];
-      const amount = parseFloat(item.amount);
+      const amount = new BigNumber(item.amount);
 
-      if (isNaN(amount) || amount <= 0) {
+      if (!amount.isFinite() || amount.isLessThanOrEqualTo(0)) {
         errors.push({ index: i, reason: 'amount must be greater than zero' });
         continue;
       }
 
       // Check min/max amount limits
       if (settings?.minSettlementAmount) {
-        const minAmount = parseFloat(settings.minSettlementAmount);
-        if (amount < minAmount) {
+        const minAmount = new BigNumber(settings.minSettlementAmount);
+        if (amount.isLessThan(minAmount)) {
           errors.push({
             index: i,
             reason: `Settlement amount ${item.amount} is below minimum ${settings.minSettlementAmount}`
@@ -1718,8 +1845,8 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
       }
 
       if (settings?.maxSettlementAmount) {
-        const maxAmount = parseFloat(settings.maxSettlementAmount);
-        if (amount > maxAmount) {
+        const maxAmount = new BigNumber(settings.maxSettlementAmount);
+        if (amount.isGreaterThan(maxAmount)) {
           errors.push({
             index: i,
             reason: `Settlement amount ${item.amount} exceeds maximum ${settings.maxSettlementAmount}`
@@ -1730,11 +1857,12 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
 
       // Check daily settlement limits
       if (settings?.dailySettlementLimit) {
-        const dailyLimit = parseFloat(settings.dailySettlementLimit);
-        if (currentDailyTotal + runningBatchTotal + amount > dailyLimit) {
+        const dailyLimit = new BigNumber(settings.dailySettlementLimit);
+        const projectedTotal = currentDailyTotal.plus(runningBatchTotal).plus(amount);
+        if (projectedTotal.isGreaterThan(dailyLimit)) {
           errors.push({
             index: i,
-            reason: `Daily settlement limit exceeded. Current: ${currentDailyTotal + runningBatchTotal}, Requested: ${amount}, Limit: ${settings.dailySettlementLimit}`
+            reason: `Daily settlement limit exceeded. Current: ${currentDailyTotal.plus(runningBatchTotal).toFixed()}, Requested: ${amount.toFixed()}, Limit: ${settings.dailySettlementLimit}`
           });
           continue;
         }
@@ -1742,7 +1870,14 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
 
       let itemResult;
       try {
-        itemResult = computeSettlementAmounts(item.amount as Amount, feeBps, monthlyVolume, discountTiers);
+        itemResult = computeSettlementAmounts(
+          item.amount as Amount,
+          feeBps,
+          monthlyVolume,
+          discountTiers,
+          item.asset,
+          { maxFeeBps, maxFeeThreshold },
+        );
       } catch (error) {
         if (error instanceof SettlementAmountError) {
           errors.push({ index: i, reason: error.message });
@@ -1760,9 +1895,10 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
         grossAmount,
         feeAmount,
         netAmount,
-        feeBps: feeSnapshot.feeBpsApplied
+        feeBps: feeSnapshot.feeBpsApplied,
+        feeSnapshot,
       });
-      runningBatchTotal += amount;
+      runningBatchTotal = runningBatchTotal.plus(amount);
     }
 
     const batchId = 'batch_' + crypto.randomUUID().replace(/-/g, '');
@@ -1795,32 +1931,67 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
             status: 'pending',
             webhookUrl,
             webhookHeaders: webhookHeaders as any,
+            feeSnapshot: item.feeSnapshot as any,
             batchId,
           });
         }
       });
 
-      // Enqueue one job per created settlement in a single round trip (#714).
-      // `addBulk` is all-or-nothing for the call itself, which matches the
-      // surrounding transaction's semantics: either every job is accepted by
-      // the queue or the failure is logged once and the request still returns.
-      const jobs: { name: string; data: SettlementJobData; opts: BulkJobOptions }[] =
-        validItems.map((item) => ({
-          name: 'process-settlement',
-          data: {
-            id: item.id,
-            merchantId: d.merchantId,
-            grossAmount: item.grossAmount,
-            asset: item.asset,
-          },
-          opts: {} as BulkJobOptions,
-        }));
-      await settlementQueue.addBulk(jobs).catch((err) => {
-        request.log.error(
-          { err, count: jobs.length, batchId },
-          'Failed to enqueue bulk settlement jobs',
-        );
+    await prisma.$transaction(async (tx) => {
+      for (const item of validItems) {
+        await createSettlementWithUniqueGuard(tx, {
+          id: item.id,
+          merchantId: d.merchantId,
+          totalAmount: item.grossAmount,
+          grossAmount: item.grossAmount,
+          feeAmount: item.feeAmount,
+          netAmount: item.netAmount,
+          feeBps: item.feeBps,
+          asset: item.asset,
+          status: 'pending',
+          webhookUrl,
+          webhookHeaders: webhookHeaders as any,
+          batchId,
+        });
+      }
+    });
+
+    // Enqueue one job per created settlement in a single round trip (#714).
+    // If addBulk fails, compensate by deleting the orphaned DB rows and
+    // releasing the idempotency lock so the caller can safely retry (#1231).
+    const jobs: { name: string; data: SettlementJobData; opts: BulkJobOptions }[] =
+      validItems.map((item) => ({
+        name: 'process-settlement',
+        data: {
+          id: item.id,
+          merchantId: d.merchantId,
+          grossAmount: item.grossAmount,
+          asset: item.asset,
+        },
+        opts: {} as BulkJobOptions,
+      }));
+    try {
+      await settlementQueue.addBulk(jobs);
+    } catch (err) {
+      request.log.error(
+        { err, count: jobs.length, batchId },
+        'Failed to enqueue bulk settlement jobs — compensating orphaned settlements',
+      );
+      await compensateBulkQueueFailure({
+        prisma,
+        settlementIds: validItems.map((item) => item.id),
+        redis,
+        merchantId: d.merchantId,
+        idempotencyKey,
+      }).catch((compErr) => {
+        request.log.error({ err: compErr, batchId }, 'Bulk compensation cleanup failed');
       });
+      return reply.code(503).send(
+        createErrorResponse(
+          'SERVICE_UNAVAILABLE',
+          'Failed to enqueue bulk settlement jobs',
+        ),
+      );
     }
 
     const responsePayload = {
@@ -1832,8 +2003,8 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
       },
     };
 
-    if (idempotencyKey) {
-      await redis.set(`idempotency:bulk_res:${idempotencyKey}`, JSON.stringify(responsePayload), 'EX', 86400).catch(err => {
+    if (bulkResponseKey) {
+      await redis.set(bulkResponseKey, JSON.stringify(responsePayload), 'EX', 86400).catch(err => {
         request.log.error({ err }, 'Redis error saving bulk idempotency response');
       });
     }
@@ -1841,6 +2012,10 @@ fastify.post<{ Body: z.infer<typeof BulkSettlementBody> }>(
     return reply.code(201).send(responsePayload);
   }
 );
+
+// Batch ids are generated as `batch_<32 hex chars>`; accept only a bounded
+// `batch_` + [A-Za-z0-9_] token so malformed identifiers never reach the DB.
+const BatchIdParam = z.string().regex(/^batch_[A-Za-z0-9_]{1,64}$/);
 
 fastify.get<{ Params: { batchId: string } }>(
   '/api/settlements/batch/:batchId/status',
@@ -1854,11 +2029,11 @@ fastify.get<{ Params: { batchId: string } }>(
     },
   },
   async (request, reply) => {
-    const { batchId } = request.params;
-
-    if (!batchId || !batchId.startsWith('batch_')) {
+    const parsedBatchId = BatchIdParam.safeParse(request.params.batchId);
+    if (!parsedBatchId.success) {
       return reply.code(400).send(createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Invalid batchId format'));
     }
+    const batchId = parsedBatchId.data;
 
     const settlements = await prisma.settlement.findMany({
       where: { batchId },
@@ -1873,18 +2048,26 @@ fastify.get<{ Params: { batchId: string } }>(
     let processing = 0;
     let completed = 0;
     let failed = 0;
+    let superseded = 0;
 
     for (const s of settlements) {
-      if (s.status === 'pending') pending++;
+      // A settlement replaced by a retry is reported under `superseded` only,
+      // so its stale status (typically `failed`) doesn't skew the batch counts.
+      if (s.supersededById != null) superseded++;
+      else if (s.status === 'pending') pending++;
       else if (s.status === 'processing') processing++;
       else if (s.status === 'completed') completed++;
       else if (s.status === 'failed') failed++;
     }
 
+    // Overall status is judged against the settlements that are still live.
+    const active = total - superseded;
     let overallStatus = 'processing';
-    if (completed === total) overallStatus = 'completed';
-    else if (failed === total) overallStatus = 'failed';
-    else if (pending === total) overallStatus = 'pending';
+    if (active > 0) {
+      if (completed === active) overallStatus = 'completed';
+      else if (failed === active) overallStatus = 'failed';
+      else if (pending === active) overallStatus = 'pending';
+    }
 
     return {
       data: {
@@ -1894,6 +2077,7 @@ fastify.get<{ Params: { batchId: string } }>(
         processing,
         completed,
         failed,
+        superseded,
         status: overallStatus,
       },
     };
@@ -1947,6 +2131,7 @@ const batchWorker = new Worker(
           minCount: env.BATCH_MIN_COUNT,
           volumeThreshold: env.BATCH_VOLUME_THRESHOLD,
           maxBatchSize: env.BATCH_MAX_SIZE,
+          redis,
         },
         lastBatchCompletedAt,
         fastify.log,
@@ -1972,17 +2157,6 @@ const batchWorker = new Worker(
   { connection: redis, concurrency: 1 }
 );
 
-// Schedule the batching job to run every BATCH_INTERVAL_SECONDS
-await batchQueue.add(
-  'batch-pending-settlements',
-  { traceId: crypto.randomUUID() },
-  {
-    repeat: {
-      every: env.BATCH_INTERVAL_SECONDS * 1000,
-    },
-  }
-);
-
 batchWorker.on('completed', (job) => {
   fastify.log.info({ jobId: job.id }, 'Batching job completed');
 });
@@ -1998,7 +2172,6 @@ batchWorker.on('failed', (job, err) => {
 // ============================================================================
 
 let isShuttingDown = false;
-let stopSettlementReaper: (() => Promise<void>) | undefined;
 
 async function gracefulShutdown(signal: string): Promise<void> {
   // Prevent multiple shutdown attempts
@@ -2006,7 +2179,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     fastify.log.warn({ signal }, 'Shutdown already in progress, ignoring duplicate signal');
     return;
   }
-  
+
   isShuttingDown = true;
   fastify.log.info({ signal }, 'Received shutdown signal, starting graceful shutdown');
 
@@ -2017,7 +2190,9 @@ async function gracefulShutdown(signal: string): Promise<void> {
   }, 30000);
 
   try {
-    await stopSettlementReaper?.();
+    if (stopReaper) {
+      await stopReaper();
+    }
 
     // 1. Close Fastify server (stops accepting new connections)
     fastify.log.info('Closing Fastify server...');
@@ -2027,26 +2202,9 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // 1b. Close the metrics server
     await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
 
-    // 2. Close BullMQ workers (drain and close gracefully, force-stop after 10s)
-    fastify.log.info('Closing BullMQ workers...');
-    await closeWorkerWithTimeout(worker, 'settlements', fastify.log, getActiveSettlementJob);
-    await closeWorkerWithTimeout(batchWorker, 'batching', fastify.log, () => undefined);
-    await closeWorkerWithTimeout(domainWorker, DOMAIN_EVENTS_QUEUE, fastify.log, () => undefined);
-    fastify.log.info('BullMQ workers closed');
-
-    // 3. Close BullMQ queues
-    fastify.log.info('Closing BullMQ queues...');
-    await settlementQueue.close();
-    await settlementDLQ.close();
-    await batchQueue.close();
-    await closeWorkerWithTimeout(webhookWorker, 'settlement-webhooks', fastify.log, getActiveWebhookJob);
-    await webhookQueue.close();
-    fastify.log.info('BullMQ queues closed');
-
-    // 4. Close Redis connection
-    fastify.log.info('Closing Redis connection...');
-    await redis.quit();
-    fastify.log.info('Redis connection closed');
+    // 2-4. Reaper, BullMQ workers/queues and Redis are closed by the onClose
+    //      hook above; this is a memoized no-op safety net if it was skipped.
+    await closeBackgroundResources();
 
     // 5. Disconnect Prisma
     fastify.log.info('Disconnecting Prisma...');
@@ -2110,7 +2268,21 @@ const start = async () => {
     startRedisMemoryMonitor(redis, fastify.log);
 
     await fastify.listen({ port: PORT, host: '0.0.0.0' });
-    stopSettlementReaper = startSettlementReaper(prisma, settlementQueue, fastify.log);
+
+    // Start settlement reaper (#496) to recover stuck processing settlements
+    stopReaper = startSettlementReaper(prisma, settlementQueue, fastify.log);
+
+    // Schedule the batching job to run every BATCH_INTERVAL_SECONDS (#320)
+    await batchQueue.add(
+      'batch-pending-settlements',
+      { traceId: crypto.randomUUID() },
+      {
+        repeat: {
+          every: env.BATCH_INTERVAL_SECONDS * 1000,
+        },
+      }
+    );
+
     fastify.log.info({ port: PORT }, 'Settlement Engine started successfully');
   } catch (err) {
     fastify.log.error(err);

@@ -1,6 +1,7 @@
 import test from 'tape';
-import { buildSettlementWebhookData } from './webhook-payload.js';
+import { buildSettlementWebhookData, resolveSettlementSigningSecret } from './webhook-payload.js';
 import { computeSettlementAmounts, FEE_VERSION } from './settlement-amounts.js';
+import { encryptField } from '@bettapay/validation';
 
 // Issue #538 — settlement webhook payloads must carry the fee breakdown so a
 // merchant can verify fee computation from the webhook alone.
@@ -90,5 +91,24 @@ test('settlement.failed payloads carry the same fee fields', (t) => {
   t.equal(data.status, 'failed');
   t.ok(data.feeSnapshot, 'feeSnapshot still present on failure');
   t.equal(data.feeVersion, FEE_VERSION);
+  t.end();
+});
+
+test('#1230: resolveSettlementSigningSecret decrypts subscription and merchant webhook secrets', (t) => {
+  const encryptedSubSecret = encryptField('whsec_sub_secret_123');
+  const resolvedFromSub = resolveSettlementSigningSecret(
+    { settings: { webhookSecret: encryptField('whsec_merchant_fallback') } },
+    { signingSecret: encryptedSubSecret },
+  );
+  t.equal(resolvedFromSub, 'whsec_sub_secret_123', 'decrypts subscription signingSecret');
+
+  const resolvedFromMerchant = resolveSettlementSigningSecret(
+    { settings: { webhookSecret: encryptField('whsec_merchant_only') } },
+    null,
+  );
+  t.equal(resolvedFromMerchant, 'whsec_merchant_only', 'decrypts merchant settings webhookSecret');
+
+  const missing = resolveSettlementSigningSecret({ settings: {} }, null);
+  t.equal(missing, undefined, 'returns undefined when no secret configured');
   t.end();
 });
