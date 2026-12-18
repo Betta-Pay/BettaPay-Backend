@@ -1,7 +1,6 @@
 import { redactReconcileLog } from './reconcile-redaction.js';
 import {
   computeSettlementPayloadHash,
-  idempotencyHashKey,
   settlementPayloadHash,
 } from './settlement-idempotency.js';
 /**
@@ -151,6 +150,7 @@ import {
   installCrashHandlers,
   MerchantCache,
   getCachedMerchant,
+  withIdempotency,
 } from "@bettapay/validation";
 import type { FeeScheduleItem } from "@bettapay/validation";
 import type { PaginatedResponse, ApiResponse, Amount } from '@bettapay/shared-types';
@@ -1615,6 +1615,13 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
       }, '[Settlement] Volume-based fee discount applied');
     }
 
+    // #1259: adopts the shared withIdempotency helper (lookup -> Redis NX
+    // claim -> guarded create) instead of hand-rolled logic. This also
+    // fixes a pre-existing bug: the old code SET the Redis claim under an
+    // *unscoped* key (`idempotency:${idempotencyKey}`) but GET it back from
+    // the *merchant-scoped* key, so a losing concurrent request could never
+    // actually find the winner's claim. withIdempotency uses one consistent
+    // key throughout.
     const rawIdempotencyKey = request.headers['idempotency-key'];
     const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
     const scopedIdempotencyKey = idempotencyKey
@@ -1632,58 +1639,46 @@ fastify.post<{ Body: z.infer<typeof CreateSettlementBody> }>(
         'Idempotency-Key was already used with different request parameters',
       ));
 
-    if (idempotencyKey && payloadHash) {
-      let claimed: string | null = null;
-      try {
-        claimed = await redis.set(`idempotency:${idempotencyKey}`, settlementId, 'EX', 86400, 'NX');
-        if (claimed !== null) {
-          // Store the canonical payload hash alongside the idempotency record.
-          await redis.set(idempotencyHashKey(idempotencyKey), payloadHash, 'EX', 86400).catch(() => undefined);
-        }
-      } catch {
-        // Redis unavailable — fall through to DB @unique constraint
-      }
-
-      if (claimed === null) {
-        // Another request atomically claimed this idempotency key first
-        const existingId = await redis.get(scopedIdempotencyKey).catch(() => null);
-        if (existingId) {
-          const existingSettlement = await prisma.settlement.findUnique({
-            where: { id: existingId },
-          });
-          if (existingSettlement) {
-            // Prefer the stored hash; fall back to the persisted settlement
-            // when it is missing (e.g. Redis evicted it).
-            const storedHash = await redis.get(idempotencyHashKey(idempotencyKey)).catch(() => null);
-            const originalHash = storedHash ?? settlementPayloadHash(existingSettlement);
-            if (originalHash !== payloadHash) return payloadMismatch();
-            return reply.code(200).send({ data: existingSettlement });
-          }
-        }
-      }
-    }
-
-    const settlement = await createSettlementWithUniqueGuard(prisma, {
-      id: settlementId,
-      merchantId: d.merchantId,
-      totalAmount: grossAmount,
-      grossAmount,
-      feeAmount,
-      netAmount,
-      feeBps,
-      asset: d.asset,
-      status: 'pending',
-      webhookUrl,
-      webhookHeaders: webhookHeaders as any,
-      feeSnapshot: feeSnapshot as any,
-      idempotencyKey: scopedIdempotencyKey,
-      idempotencyKeyExpiresAt: scopedIdempotencyKey ? new Date(Date.now() + 86400_000) : undefined,
+    const outcome = await withIdempotency({
+      key: scopedIdempotencyKey ?? null,
+      redis,
+      // The settlement dialect: the claim value is the new record's id, so
+      // a race loser resolves the winner's full record via resolveClaim
+      // below, then this route does its own payload-hash comparison on
+      // that record (matching the previous behavior exactly) rather than
+      // relying on withIdempotency's own claimValue-vs-payloadHash check,
+      // which compares the stored claim value directly and would always
+      // mismatch here since the stored value is an id, not a hash.
+      claimValue: settlementId,
+      lookupExisting: scopedIdempotencyKey
+        ? () => prisma.settlement.findUnique({ where: { idempotencyKey: scopedIdempotencyKey } })
+        : undefined,
+      resolveClaim: (storedId) => prisma.settlement.findUnique({ where: { id: storedId } }),
+      create: () =>
+        createSettlementWithUniqueGuard(prisma, {
+          id: settlementId,
+          merchantId: d.merchantId,
+          totalAmount: grossAmount,
+          grossAmount,
+          feeAmount,
+          netAmount,
+          feeBps,
+          asset: d.asset,
+          status: 'pending',
+          webhookUrl,
+          webhookHeaders: webhookHeaders as any,
+          feeSnapshot: feeSnapshot as any,
+          idempotencyKey: scopedIdempotencyKey,
+          idempotencyKeyExpiresAt: scopedIdempotencyKey ? new Date(Date.now() + 86400_000) : undefined,
+        }),
     });
 
-    // The DB unique guard returned a pre-existing settlement for this key
-    // (Redis was unavailable or lost the claim): verify it is a true replay.
-    if (idempotencyKey && payloadHash && settlement.id !== settlementId) {
-      if (settlementPayloadHash(settlement) !== payloadHash) return payloadMismatch();
+    const settlement = outcome.result;
+
+    if (outcome.deduped) {
+      if (payloadHash && settlementPayloadHash(settlement) !== payloadHash) {
+        return payloadMismatch();
+      }
       return reply.code(200).send({ data: settlement });
     }
 

@@ -64,6 +64,7 @@ import {
   auditRouteAuthPolicy,
   installCrashHandlers,
   GoogleAuthBody,
+  withIdempotency,
 } from "@bettapay/validation";
 import * as promClient from "prom-client";
 import {
@@ -297,6 +298,38 @@ const PAYMENT_LIST_OPENAPI_PATH = {
 export const IDEMPOTENCY_KEY_MAX_LEN = 255;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const IDEMPOTENCY_TTL_SECONDS = IDEMPOTENCY_TTL_MS / 1000;
+
+// #1259: payment-creation counterpart to settlement-engine's
+// computeSettlementPayloadHash — hashes the request fields that define a
+// payment, so the same Idempotency-Key reused with different parameters is
+// a 409 instead of a silent replay of an unrelated payment.
+function buildPaymentIdempotencyKey(merchantId: string, idempotencyKey: string): string {
+  return `${merchantId}:${idempotencyKey}`;
+}
+
+function computePaymentPayloadHash(fields: {
+  merchantId: string;
+  payerId?: string | null;
+  amount: string;
+  asset: string;
+  reference?: string | null;
+  convertTo?: string | null;
+}): string {
+  const canonical = JSON.stringify([
+    fields.merchantId,
+    fields.payerId ?? null,
+    fields.amount,
+    fields.asset,
+    fields.reference ?? null,
+    fields.convertTo ?? null,
+  ]);
+  return crypto.createHash("sha256").update(canonical).digest("hex");
+}
+
+/** Redis key holding the canonical payload hash for a payment idempotency key. */
+function paymentIdempotencyHashKey(scopedKey: string): string {
+  return `idempotency:hash:${scopedKey}`;
+}
 // Bulk-cancel summaries share the existing Redis idempotency store. The key is
 // deliberately namespaced so it cannot collide with payment/settlement keys.
 const BULK_CANCEL_IDEMPOTENCY_KEY_PREFIX = "idempotency:bulk-cancel:";
@@ -3269,22 +3302,57 @@ fastify.get('/api/admin/auth/ip-score', {
           );
       }
 
+      // #1259: scoped by merchantId (buildPaymentIdempotencyKey), matching
+      // settlement-engine's own convention, so two merchants can never
+      // collide on the same client-chosen key string.
+      const scopedIdempotencyKey = idempotencyKey
+        ? buildPaymentIdempotencyKey(d.merchantId, idempotencyKey)
+        : null;
+      const payloadHash = scopedIdempotencyKey
+        ? computePaymentPayloadHash({
+            merchantId: d.merchantId,
+            payerId: d.payerId,
+            amount: d.amount,
+            asset: d.asset,
+            reference: d.reference,
+            convertTo: d.convertTo,
+          })
+        : null;
+      const idempotencyPayloadMismatch = () =>
+        reply
+          .code(409)
+          .send(
+            createErrorResponse(
+              "IDEMPOTENCY_PAYLOAD_MISMATCH",
+              "Idempotency-Key was already used with different request parameters",
+            ),
+          );
+
       // ── 3. Idempotency check: look for a non-expired record with the same key ───
-      if (idempotencyKey !== null) {
-        const now = new Date();
+      // Checked before the FX quote fetch below so a cache hit never incurs
+      // an unnecessary upstream call.
+      if (scopedIdempotencyKey !== null) {
         const existing = await prisma.payment.findFirst({
           where: {
-            idempotencyKey,
-            idempotencyKeyExpiresAt: { gt: now },
+            idempotencyKey: scopedIdempotencyKey,
+            idempotencyKeyExpiresAt: { gt: new Date() },
           },
         });
 
         if (existing) {
+          const storedHash = await redis
+            .get(paymentIdempotencyHashKey(scopedIdempotencyKey))
+            .catch(() => null);
+          if (storedHash && payloadHash && storedHash !== payloadHash) {
+            return idempotencyPayloadMismatch();
+          }
           request.log.info(
             { idempotencyKey, paymentId: existing.id },
             "Idempotency hit — returning cached payment",
           );
-          return reply.code(200).send({ data: existing });
+          // Echo back the client's raw key, not the merchant-scoped value
+          // stored internally in the DB column.
+          return reply.code(200).send({ data: { ...existing, idempotencyKey } });
         }
       }
 
@@ -3292,6 +3360,7 @@ fastify.get('/api/admin/auth/ip-score', {
       const idempotencyKeyExpiresAt = idempotencyKey
         ? new Date(Date.now() + IDEMPOTENCY_TTL_MS)
         : null;
+      const paymentId = "pay_" + crypto.randomUUID().replace(/-/g, "");
 
       let fxQuote: Awaited<ReturnType<typeof fxClient.getQuote>> = null;
       if (d.convertTo) {
@@ -3320,47 +3389,88 @@ fastify.get('/api/admin/auth/ip-score', {
         }
       }
 
-      let payment;
-      try {
-        payment = await prisma.$transaction(async (tx) => {
-          const created = await tx.payment.create({
-            data: {
-              id: "pay_" + crypto.randomUUID().replace(/-/g, ""),
-              merchantId: d.merchantId,
-              payerId: d.payerId,
-              amount: d.amount,
-              asset: d.asset,
-              reference: d.reference,
-              status: "initiated",
-              idempotencyKey: idempotencyKey ?? undefined,
-              idempotencyKeyExpiresAt: idempotencyKeyExpiresAt ?? undefined,
-            },
-          });
-          await logAuditEvent(
-            "payment.created",
-            "payment",
-            created.id,
-            { before: null, after: created },
-            request,
-            tx as unknown as Parameters<typeof logAuditEvent>[5],
-          );
-          return created;
-        });
-      } catch (err: unknown) {
-        if (
-          idempotencyKey !== null &&
+      // #1259: adopts the shared withIdempotency helper (Redis NX claim,
+      // guarded create, P2002-winner fallback) instead of hand-rolled
+      // create/catch logic.
+      const outcome = await withIdempotency({
+        key: scopedIdempotencyKey,
+        redis,
+        redisTtlSeconds: IDEMPOTENCY_TTL_SECONDS,
+        // Settlement dialect: the claim value is the new record's id, so a
+        // race loser resolves the winner's full record via resolveClaim,
+        // then this route does its own payload-hash comparison (stored
+        // separately via paymentIdempotencyHashKey) rather than relying on
+        // withIdempotency's own claimValue-vs-payloadHash check.
+        claimValue: paymentId,
+        lookupExisting: scopedIdempotencyKey
+          ? () =>
+              prisma.payment.findFirst({
+                where: {
+                  idempotencyKey: scopedIdempotencyKey,
+                  idempotencyKeyExpiresAt: { gt: new Date() },
+                },
+              })
+          : undefined,
+        resolveClaim: (storedId) =>
+          prisma.payment.findUnique({ where: { id: storedId } }),
+        create: () =>
+          prisma.$transaction(async (tx) => {
+            const created = await tx.payment.create({
+              data: {
+                id: paymentId,
+                merchantId: d.merchantId,
+                payerId: d.payerId,
+                amount: d.amount,
+                asset: d.asset,
+                reference: d.reference,
+                status: "initiated",
+                idempotencyKey: scopedIdempotencyKey ?? undefined,
+                idempotencyKeyExpiresAt: idempotencyKeyExpiresAt ?? undefined,
+              },
+            });
+            await logAuditEvent(
+              "payment.created",
+              "payment",
+              created.id,
+              { before: null, after: created },
+              request,
+              tx as unknown as Parameters<typeof logAuditEvent>[5],
+            );
+            return created;
+          }),
+        isUniqueViolation: (err) =>
           err instanceof Prisma.PrismaClientKnownRequestError &&
-          err.code === "P2002"
-        ) {
-          const raced = await prisma.payment.findFirst({
-            where: { idempotencyKey, idempotencyKeyExpiresAt: { gt: new Date() } },
-          });
-          if (raced) {
-            request.log.info({ idempotencyKey, paymentId: raced.id }, "Idempotency race lost — returning winner");
-            return reply.code(200).send({ data: raced });
+          err.code === "P2002",
+      });
+
+      const payment = outcome.result;
+
+      if (outcome.deduped) {
+        if (scopedIdempotencyKey && payloadHash) {
+          const storedHash = await redis
+            .get(paymentIdempotencyHashKey(scopedIdempotencyKey))
+            .catch(() => null);
+          if (storedHash && storedHash !== payloadHash) {
+            return idempotencyPayloadMismatch();
           }
         }
-        throw err;
+        request.log.info(
+          { idempotencyKey, paymentId: payment.id, source: outcome.source },
+          "Idempotency race lost — returning winner",
+        );
+        return reply.code(200).send({ data: { ...payment, idempotencyKey } });
+      }
+
+      // Fresh create: store the payload hash for future mismatch detection.
+      if (scopedIdempotencyKey && payloadHash) {
+        await redis
+          .set(
+            paymentIdempotencyHashKey(scopedIdempotencyKey),
+            payloadHash,
+            "EX",
+            IDEMPOTENCY_TTL_SECONDS,
+          )
+          .catch(() => undefined);
       }
 
       request.log.info(
@@ -3392,11 +3502,13 @@ fastify.get('/api/admin/auth/ip-score', {
           );
         });
 
+      // Echo back the client's raw key, not the merchant-scoped value stored
+      // internally in the DB column.
       if (d.convertTo) {
-        return reply.code(201).send({ data: { ...payment, fxQuote } });
+        return reply.code(201).send({ data: { ...payment, idempotencyKey, fxQuote } });
       }
 
-      return reply.code(201).send({ data: payment });
+      return reply.code(201).send({ data: { ...payment, idempotencyKey } });
     },
   );
 

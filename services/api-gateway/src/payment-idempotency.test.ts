@@ -53,10 +53,12 @@ test('2. First request with Idempotency-Key creates a payment (201)', async (t) 
 
   t.equal(res.statusCode, 201, 'returns 201');
   const body = JSON.parse(res.body);
-  t.equal(body.data.idempotencyKey, key, 'idempotencyKey is stored on the payment');
+  t.equal(body.data.idempotencyKey, key, 'response echoes back the raw client key');
 
   const stored = await mockPrisma.payment.findUnique({ where: { id: body.data.id } });
-  t.equal(stored.idempotencyKey, key, 'persisted idempotencyKey in DB');
+  // #1259: the DB column stores a merchant-scoped composite key so two
+  // merchants can never collide on the same client-chosen key string.
+  t.equal(stored.idempotencyKey, `${MERCHANT_ID}:${key}`, 'persisted idempotencyKey is merchant-scoped in DB');
 
   await app.close();
   t.end();
@@ -70,7 +72,8 @@ test('3. Duplicate request with same Idempotency-Key returns existing payment (2
     amount: '10.00',
     asset: 'USDC',
     status: 'initiated',
-    idempotencyKey: key,
+    // #1259: lookups now filter on the merchant-scoped composite key.
+    idempotencyKey: `${MERCHANT_ID}:${key}`,
     idempotencyKeyExpiresAt: new Date(Date.now() + 86400000),
   };
   const { app } = await createTestApp({}, {
@@ -133,7 +136,7 @@ test('5. TTL expiration — expired key is treated as absent, new payment is cre
     amount: '10.00',
     asset: 'USDC',
     status: 'initiated',
-    idempotencyKey: key,
+    idempotencyKey: `${MERCHANT_ID}:${key}`,
     idempotencyKeyExpiresAt: new Date(Date.now() - 1000), // expired
   };
 
