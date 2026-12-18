@@ -581,6 +581,34 @@ export const EnvSchema = z
     }
 
     if (data.NODE_ENV === "production") {
+      // #1252 — Reject placeholder or malformed Stellar strkeys in production.
+      // Contract IDs must be C... contract strkeys, ADMIN_ADDRESS a G...
+      // account strkey, and ADMIN_SECRET an S... secret strkey; each is a
+      // fixed prefix followed by 55 base32 chars (A-Z, 2-7).
+      const strkeyChecks: Array<{
+        field:
+          | "SETTLEMENT_CONTRACT_ID"
+          | "GOVERNANCE_CONTRACT_ID"
+          | "ADMIN_ADDRESS"
+          | "ADMIN_SECRET";
+        re: RegExp;
+        prefix: string;
+      }> = [
+        { field: "SETTLEMENT_CONTRACT_ID", re: /^C[A-Z2-7]{55}$/, prefix: "C" },
+        { field: "GOVERNANCE_CONTRACT_ID", re: /^C[A-Z2-7]{55}$/, prefix: "C" },
+        { field: "ADMIN_ADDRESS", re: /^G[A-Z2-7]{55}$/, prefix: "G" },
+        { field: "ADMIN_SECRET", re: /^S[A-Z2-7]{55}$/, prefix: "S" },
+      ];
+      for (const { field, re, prefix } of strkeyChecks) {
+        if (!re.test(data[field])) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `${field} must be a valid Stellar strkey starting with '${prefix}'`,
+            path: [field],
+          });
+        }
+      }
+
       const secret = data.JWT_SECRET;
       if (!secret) {
         ctx.addIssue({
