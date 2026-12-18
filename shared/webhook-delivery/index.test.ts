@@ -249,11 +249,23 @@ test('webhook delivery queue mock — exercises success and failure paths', asyn
  * This works because `new Worker(name, processor, opts)` is called inside
  * createWebhookWorker — our subclass intercepts it before any Redis I/O.
  */
+// #1261: createWebhookWorker now re-validates the resolved IP immediately
+// before every delivery attempt. Every pre-existing call site below targets
+// a non-resolvable `.example`/`.test`-style hostname, so without a safe
+// default here every one of them would now fail a *real* DNS lookup before
+// ever reaching the mocked fetchImpl. 93.184.216.34 is this codebase's own
+// established "known-public, non-private IP literal" convention (see
+// shared/validation/webhookSchema.test.ts) — tests that specifically
+// exercise the new DNS-rebinding protection pass their own `dnsResolve`
+// override instead.
+const SAFE_PUBLIC_IP_DNS_RESOLVE = async () => [{ address: '93.184.216.34' }];
+
 function extractProcessor(
   fetchImpl: typeof fetch,
   loggerOverride?: WebhookLogger,
   redisOverride?: DedupRedis,
   workerOpts?: { timeoutMs?: number },
+  dnsResolveOverride?: (hostname: string) => Promise<{ address: string }[]>,
 ): ((job: FakeJob) => Promise<void>) | null {
   let captured: ((job: FakeJob) => Promise<void>) | null = null;
 
@@ -292,6 +304,7 @@ function extractProcessor(
       concurrency: 1,
       redis: redisOverride,
       timeoutMs: workerOpts?.timeoutMs,
+      dnsResolve: dnsResolveOverride ?? SAFE_PUBLIC_IP_DNS_RESOLVE,
     });
 
     // BullMQ v5 stores the processor as `processFn` on the Worker instance
@@ -1541,6 +1554,125 @@ test('worker processor — opaqueredirect response is rejected', async (t) => {
     threw = (err as Error).message.includes('Redirect');
   }
   t.ok(threw, 'opaqueredirect treated as a redirect failure');
+  t.end();
+});
+
+// ── Part 7c: delivery-time IP revalidation (#1261) ───────────────────────────
+//
+// Registration-time SSRF validation (shared/validation/webhookSchema.ts,
+// #900) only checks the hostname once, when a webhook is created. A
+// worker's delivery attempt can run much later (the first attempt, or any
+// BullMQ retry) — long enough for DNS to have been repointed at a private/
+// loopback/metadata address since. These tests exercise the worker's own
+// re-check, which runs immediately before every fetchImpl call.
+
+test('worker processor — rejects delivery when the hostname now resolves to a private IP (DNS rebinding)', async (t) => {
+  let fetchCalled = false;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const rebindToLoopback = async () => [{ address: '127.0.0.1' }];
+  const processor = extractProcessor(mockFetch, undefined, undefined, undefined, rebindToLoopback);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — DNS rebinding test skipped');
+    t.end();
+    return;
+  }
+
+  let error: Error | null = null;
+  try {
+    await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {} }) as any);
+  } catch (err) {
+    error = err as Error;
+  }
+
+  t.ok(error?.message.includes('rebinding') || error?.message.includes('private'), 'delivery is refused with a clear error');
+  t.notOk(fetchCalled, 'fetchImpl is never reached once the resolved IP fails revalidation');
+  t.end();
+});
+
+test('worker processor — rejects delivery when the hostname resolves to the cloud metadata address', async (t) => {
+  let fetchCalled = false;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const rebindToMetadata = async () => [{ address: '169.254.169.254' }];
+  const processor = extractProcessor(mockFetch, undefined, undefined, undefined, rebindToMetadata);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — metadata rebinding test skipped');
+    t.end();
+    return;
+  }
+
+  let threw = false;
+  try {
+    await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {} }) as any);
+  } catch {
+    threw = true;
+  }
+  t.ok(threw, 'delivery to the cloud metadata IP is refused');
+  t.notOk(fetchCalled, 'fetchImpl is never reached');
+  t.end();
+});
+
+test('worker processor — rejects a loopback IP literal target without a DNS lookup', async (t) => {
+  let fetchCalled = false;
+  let resolverCalled = false;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200 } as Response;
+  };
+  const resolverThatMustNotRun = async () => {
+    resolverCalled = true;
+    return [{ address: '93.184.216.34' }];
+  };
+
+  const processor = extractProcessor(mockFetch, undefined, undefined, undefined, resolverThatMustNotRun);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — IP literal test skipped');
+    t.end();
+    return;
+  }
+
+  let threw = false;
+  try {
+    await processor(makeFakeJob({ url: 'http://127.0.0.1:8080/hook', event: {} }) as any);
+  } catch {
+    threw = true;
+  }
+  t.ok(threw, 'an IP-literal target is checked directly, with no DNS step at all');
+  t.notOk(fetchCalled, 'fetchImpl is never reached');
+  t.notOk(resolverCalled, 'a target that is already an IP literal needs no DNS resolution');
+  t.end();
+});
+
+test('worker processor — delivers normally when the resolved IP is public', async (t) => {
+  let fetchCalled = false;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200 } as Response;
+  };
+
+  const resolvesToPublicIp = async () => [{ address: '93.184.216.34' }];
+  const processor = extractProcessor(mockFetch, undefined, undefined, undefined, resolvesToPublicIp);
+  if (!processor) {
+    t.pass('Worker constructor unavailable (no Redis) — public resolution test skipped');
+    t.end();
+    return;
+  }
+
+  let threw = false;
+  try {
+    await processor(makeFakeJob({ url: 'https://merchant.example/hook', event: {} }) as any);
+  } catch {
+    threw = true;
+  }
+  t.notOk(threw, 'a genuinely public resolved IP does not block delivery');
+  t.ok(fetchCalled, 'fetchImpl is reached once revalidation passes');
   t.end();
 });
 
