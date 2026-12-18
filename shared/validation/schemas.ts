@@ -362,6 +362,26 @@ export const IdempotencyKeySchema = z
   .uuid({ message: "idempotencyKey must be a valid UUID" });
 export type IdempotencyKey = z.infer<typeof IdempotencyKeySchema>;
 
+// #1258: `merchant.id` (set from `CreateMerchantBody.id`, the primary key
+// every other schema's `merchantId` field looks up) is a caller-chosen
+// identifier, not a Stellar address — that's what `ownerId` is for. Before
+// this, `CreateMerchantBody.id` accepted any non-empty string while
+// `CreatePaymentBody.merchantId` required `StellarAddressSchema` and
+// `CreateSettlementBody.merchantId` required this same alphanumeric/
+// underscore shape, so a merchant created with (for example) a hyphenated
+// slug could never be referenced in a payment request, and one created
+// with an arbitrary string could never be referenced in either. One shared
+// schema, applied everywhere a merchant id is accepted, makes every
+// registered merchant id usable consistently.
+export const MerchantIdSchema = z
+  .string()
+  .min(1, "merchantId is required")
+  .max(64, "merchantId must not exceed 64 characters")
+  .regex(
+    /^[A-Za-z0-9_-]+$/,
+    "merchantId must be alphanumeric (underscores and hyphens allowed)",
+  );
+
 /**
  * Builds the MerchantSettings schema with env-aware webhook URL validation.
  *
@@ -415,7 +435,7 @@ export const MerchantSettings = createMerchantSettings();
 export type MerchantSettings = z.infer<typeof MerchantSettings>;
 
 export const CreateMerchantBody = z.object({
-  id: z.string().min(1, "id is required"),
+  id: MerchantIdSchema,
   name: z.string().min(1, "name is required"),
   ownerId: StellarAddressSchema, // validated Stellar public key
   settings: MerchantSettings.optional(),
@@ -427,7 +447,7 @@ export const CreateMerchantBody = z.object({
 
 export const CreatePaymentBody = z
   .object({
-    merchantId: StellarAddressSchema,
+    merchantId: MerchantIdSchema,
     amount: AmountString,
     asset: CurrencyCode,
     convertTo: CurrencyCode.optional(),
@@ -441,7 +461,7 @@ export const CreatePaymentBody = z
 
 export const CreateSettlementBody = z
   .object({
-    merchantId: z.string().regex(/^[A-Za-z0-9_]+$/, "Invalid merchantId"),
+    merchantId: MerchantIdSchema,
     amount: SettlementAmountString.optional(),
     asset: CurrencyCode.optional(),
     items: z
@@ -474,7 +494,7 @@ export const CreateSettlementBody = z
 
 export const BulkSettlementBody = z
   .object({
-    merchantId: z.string().regex(/^[A-Za-z0-9_]+$/, "Invalid merchantId"),
+    merchantId: MerchantIdSchema,
     settlements: z.array(
       z.object({
         amount: SettlementAmountString,

@@ -26,10 +26,14 @@ export function parseAmount(value: string): Amount {
 /** Integer Stellar stroop amount encoded as a string, e.g. "15005000000". */
 export type Stroops = string;
 
-// Shared API response envelope
+// Shared API response envelope (ADR-009). ErrorResponse already has the
+// shape { error: { code, message, ... } }; wrapping it again as
+// `{ error: ErrorResponse }` double-nests to { error: { error: {...} } },
+// which disagrees with every runtime error envelope (createErrorResponse)
+// and the ADR's own documented shape.
 export type ApiResponse<T> =
   | { data: T }
-  | { error: ErrorResponse };
+  | ErrorResponse;
 
 // Paginated response wrapper
 export type PaginationMeta = {

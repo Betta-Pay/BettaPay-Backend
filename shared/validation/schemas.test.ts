@@ -3,12 +3,14 @@ import assert from 'node:assert';
 import fc from 'fast-check';
 import {
   AmountString,
+  BulkSettlementBody,
   CreateMerchantBody,
   CreatePaymentBody,
   CreateSettlementBody,
   DateRangeQuery,
   FeeScheduleItem,
   IdempotencyKeySchema,
+  MerchantIdSchema,
   PaginationQuery,
   PositiveAmountString,
   StellarAddressSchema,
@@ -348,6 +350,75 @@ test('CreateSettlementBody validation', async (t) => {
   });
 });
 
+// ── #1258: merchantId format aligned across merchant/payment/settlement ────
+
+test('MerchantIdSchema', async (t) => {
+  await t.test('accepts a caller-chosen slug-style id (the actual CreateMerchantBody.id shape)', () => {
+    assert.equal(MerchantIdSchema.parse('shop-123'), 'shop-123');
+    assert.equal(MerchantIdSchema.parse('merchant_1'), 'merchant_1');
+  });
+
+  await t.test('also accepts a Stellar-address-shaped id', () => {
+    assert.equal(MerchantIdSchema.parse(VALID_STELLAR_PUBLIC_KEY), VALID_STELLAR_PUBLIC_KEY);
+  });
+
+  await t.test('rejects empty, oversized, and non-alphanumeric values', () => {
+    assert.throws(() => MerchantIdSchema.parse(''));
+    assert.throws(() => MerchantIdSchema.parse('a'.repeat(65)));
+    assert.throws(() => MerchantIdSchema.parse('has a space'));
+    assert.throws(() => MerchantIdSchema.parse('has/a/slash'));
+  });
+});
+
+test('#1258: any id accepted by CreateMerchantBody is accepted by CreatePaymentBody, CreateSettlementBody, and BulkSettlementBody', () => {
+  // A merchant created with this id (the realistic, non-Stellar-address
+  // shape most of this codebase's own test fixtures already use for
+  // merchant ids, e.g. 'merchant-1'/'merch_1'/'m1') previously could not be
+  // referenced in a payment request at all, and needed a different id shape
+  // again for settlements.
+  const realisticMerchantId = 'merchant-1';
+  assert.equal(CreateMerchantBody.shape.id.parse(realisticMerchantId), realisticMerchantId);
+
+  const payment = CreatePaymentBody.parse({
+    merchantId: realisticMerchantId,
+    amount: '10.00',
+    asset: 'USDC',
+  });
+  assert.equal(payment.merchantId, realisticMerchantId);
+
+  const settlement = CreateSettlementBody.parse({
+    merchantId: realisticMerchantId,
+    amount: '10.00',
+    asset: 'USDC',
+  });
+  assert.equal(settlement.merchantId, realisticMerchantId);
+
+  const bulk = BulkSettlementBody.parse({
+    merchantId: realisticMerchantId,
+    settlements: [{ amount: '10.00', asset: 'USDC' }],
+  });
+  assert.equal(bulk.merchantId, realisticMerchantId);
+});
+
+test('#1258: a merchantId rejected by one schema is rejected by all of them identically', () => {
+  const invalidMerchantId = 'not a valid merchant id';
+  assert.throws(() => CreateMerchantBody.shape.id.parse(invalidMerchantId));
+  assert.throws(() => CreatePaymentBody.parse({
+    merchantId: invalidMerchantId,
+    amount: '10.00',
+    asset: 'USDC',
+  }));
+  assert.throws(() => CreateSettlementBody.parse({
+    merchantId: invalidMerchantId,
+    amount: '10.00',
+    asset: 'USDC',
+  }));
+  assert.throws(() => BulkSettlementBody.parse({
+    merchantId: invalidMerchantId,
+    settlements: [{ amount: '10.00', asset: 'USDC' }],
+  }));
+});
+
 test('IdempotencyKeySchema validation', async (t) => {
   await t.test('Valid UUID v4 passes', () => {
     const key = '550e8400-e29b-41d4-a716-446655440000';
@@ -475,7 +546,7 @@ test('StellarAddressSchema validation', async (t) => {
     );
   });
 
-  await t.test('CreatePaymentBody validates merchantId and payerId as Stellar addresses', () => {
+  await t.test('CreatePaymentBody accepts a Stellar-address-shaped merchantId', () => {
     const result = CreatePaymentBody.parse({
       merchantId: VALID_STELLAR_PUBLIC_KEY,
       payerId: VALID_STELLAR_PUBLIC_KEY,
@@ -488,13 +559,18 @@ test('StellarAddressSchema validation', async (t) => {
   });
 
   await t.test('CreatePaymentBody rejects invalid merchantId', () => {
+    // #1258: merchantId is now validated as a merchant identifier (what
+    // `CreateMerchantBody.id` actually is), not a Stellar address — a
+    // hyphenated id like INVALID_STELLAR_PUBLIC_KEY ('merchant-1') is a
+    // perfectly valid merchantId now. Use a value that fails the new
+    // format instead (spaces are not a valid merchantId character).
     assert.throws(
       () => CreatePaymentBody.parse({
-        merchantId: INVALID_STELLAR_PUBLIC_KEY,
+        merchantId: 'merchant 1',
         amount: '100.00',
         asset: 'USDC',
       }),
-      /Invalid Stellar public key/
+      /merchantId/
     );
   });
 

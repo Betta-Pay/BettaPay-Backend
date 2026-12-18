@@ -257,3 +257,40 @@ test('8. readIdempotencyKey unit tests (#977)', (t) => {
 
   t.end();
 });
+
+// #1263: idempotencyKey is unique on [merchantId, idempotencyKey] in the DB
+// schema, not globally — two different merchants reusing the same
+// client-chosen key string must not collide.
+test('9. Two different merchants reusing the same Idempotency-Key do not collide', async (t) => {
+  const otherMerchantId = 'merch_other_idem_1';
+  const { app, mockPrisma } = await createTestApp({}, {
+    merchants: [{ ...MOCK_MERCHANT_ACTIVE }, { ...MOCK_MERCHANT_ACTIVE, id: otherMerchantId }],
+  });
+  const key = crypto.randomUUID();
+
+  const tokenA = generateTestJwt(app, { merchantId: MERCHANT_ID, ownerId: MOCK_MERCHANT_ACTIVE.ownerId });
+  const resA = await app.inject({
+    method: 'POST',
+    url: '/api/payments',
+    headers: { authorization: `Bearer ${tokenA}`, 'idempotency-key': key, ...CSRF },
+    payload: { merchantId: MERCHANT_ID, amount: '10.00', asset: 'USDC' },
+  });
+  t.equal(resA.statusCode, 201, 'first merchant creates a payment');
+
+  const tokenB = generateTestJwt(app, { merchantId: otherMerchantId, ownerId: MOCK_MERCHANT_ACTIVE.ownerId });
+  const resB = await app.inject({
+    method: 'POST',
+    url: '/api/payments',
+    headers: { authorization: `Bearer ${tokenB}`, 'idempotency-key': key, ...CSRF },
+    payload: { merchantId: otherMerchantId, amount: '20.00', asset: 'USDC' },
+  });
+  t.equal(resB.statusCode, 201, 'second merchant with the same raw key also creates a payment (201, not a cached 200)');
+
+  const bodyA = JSON.parse(resA.body);
+  const bodyB = JSON.parse(resB.body);
+  t.notEqual(bodyA.data.id, bodyB.data.id, 'two distinct payments were created');
+  t.equal(mockPrisma.store.payments.length, 2, 'both payments persisted');
+
+  await app.close();
+  t.end();
+});

@@ -69,7 +69,7 @@ import {
   type CircuitBreakerState,
 } from "./circuit-breaker.js";
 
-const env = validateEnvOrExit(process.env);
+const env = validateEnvOrExit(process.env, undefined, "fx-engine");
 const PORT = Number(process.env.PORT ?? "3002");
 const startTime = Date.now();
 const SERVICE_VERSION = readServiceVersion(import.meta.url);

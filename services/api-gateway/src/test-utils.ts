@@ -131,6 +131,8 @@ export function createMockPrisma(initialData: MockData = {}) {
       return (
         store.payments.find((p) => {
           if (where.id && p.id !== where.id) return false;
+          // #1263: idempotencyKey is scoped to [merchantId, idempotencyKey].
+          if (where.merchantId && p.merchantId !== where.merchantId) return false;
           if (where.idempotencyKey && p.idempotencyKey !== where.idempotencyKey) return false;
           if (where.idempotencyKeyExpiresAt?.gt && p.idempotencyKeyExpiresAt && new Date(p.idempotencyKeyExpiresAt) <= where.idempotencyKeyExpiresAt.gt) return false;
           return true;

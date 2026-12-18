@@ -253,6 +253,55 @@ test('POOL_ALERT_THRESHOLD_RATIO: exported constant is 0.8 (80%)', () => {
   assert.equal(POOL_ALERT_THRESHOLD_RATIO, 0.8);
 });
 
+// ── #1256: utilisation measured against the configured pool max ─────────────
+
+test('updatePrismaPoolMetrics: a low-traffic single-connection pool does not false-alarm at 100%', () => {
+  const registry = createMockRegistry();
+  const warnings: Array<{ obj: any; msg?: string }> = [];
+  const logger = { warn: (obj: object, msg?: string) => warnings.push({ obj, msg }) };
+
+  // pg.Pool has only ever opened 1 connection so far (quiet traffic), and
+  // it happens to be busy right now -- but the pool is configured for up
+  // to 10. Comparing against totalCount (1/1 = 100%) would have alerted;
+  // comparing against the configured max (1/10 = 10%) must not.
+  const quietPool = { totalCount: 1, idleCount: 0, waitingCount: 0, activeCount: 1, options: { max: 10 } };
+  updatePrismaPoolMetrics(quietPool, registry, logger);
+
+  assert.equal(registry.metricsStore['prisma_pool_used'].getVal(), 1, 'gauge still reports the real active count');
+  assert.equal(warnings.length, 0, 'no false-positive alert for a quiet, low-connection-count pool');
+});
+
+test('updatePrismaPoolMetrics: alerts once active connections approach the configured max, not totalCount', () => {
+  const registry = createMockRegistry();
+  const warnings: Array<{ obj: any; msg?: string }> = [];
+  const logger = { warn: (obj: object, msg?: string) => warnings.push({ obj, msg }) };
+
+  // 8 active out of a pool that has opened 9 connections so far, configured
+  // for up to 10. Against totalCount this would be 89% (already over); the
+  // correct 8/10 = 80% is exactly at the default threshold.
+  const nearlyFull = { totalCount: 9, idleCount: 1, waitingCount: 0, activeCount: 8, options: { max: 10 } };
+  updatePrismaPoolMetrics(nearlyFull, registry, logger);
+
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].obj.totalCount, 10, 'the alert payload reports the configured max, not totalCount');
+  assert.equal(warnings[0].obj.utilisationPct, 80);
+});
+
+test('updatePrismaPoolMetrics: falls back to totalCount when options.max is not provided', () => {
+  const registry = createMockRegistry();
+  const warnings: Array<{ obj: any; msg?: string }> = [];
+  const logger = { warn: (obj: object, msg?: string) => warnings.push({ obj, msg }) };
+
+  // No `options` field at all -- matches every pre-existing test/caller in
+  // this file, and must preserve the old (totalCount-denominator) behavior.
+  const noOptions = { totalCount: 10, idleCount: 1, waitingCount: 0, activeCount: 9 };
+  updatePrismaPoolMetrics(noOptions, registry, logger);
+
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].obj.totalCount, 10);
+  assert.equal(warnings[0].obj.utilisationPct, 90);
+});
+
 // ── Issue #898: Prisma pool saturation tests ──────────────────────────────────
 
 test('Issue #898: saturation boundary tests just below (79%), at (80%), and above (81%) threshold', () => {

@@ -45,6 +45,7 @@ import {
   getPrismaLogLevels,
   setupPrismaQueryLogging,
   buildPrismaConnectionUrl,
+  applyReadReplicas,
   connectWithRetry,
   registerRequestId,
   createLoggerOptions,
@@ -652,7 +653,7 @@ export const paymentEventsRouteSchema = {
 // (cors.ts, webhookSchema.ts) rather than being duplicated ad-hoc here.
 const { isProduction } = createValidationContext();
 
-const env = validateEnvOrExit(process.env);
+const env = validateEnvOrExit(process.env, undefined, "api-gateway");
 const updateMerchantSettingsBody = createUpdateMerchantSettingsBody(env.NODE_ENV);
 const PORT = Number(process.env.PORT ?? "3000");
 const startTime = Date.now();
@@ -719,7 +720,10 @@ export function getDefaultPrisma(): PrismaClient {
       connectionTimeoutMillis: env.DATABASE_POOL_TIMEOUT * 1000,
     });
     const adapter = new PrismaPg(sharedPgPool);
-    defaultPrisma = new PrismaClient({ adapter, log: getPrismaLogLevels() });
+    defaultPrisma = applyReadReplicas(
+      new PrismaClient({ adapter, log: getPrismaLogLevels() }),
+      env.DATABASE_READ_REPLICA_URL,
+    );
     startPrismaPoolMetricsCollector(
       sharedPgPool,
       promClient.register,
@@ -2825,23 +2829,19 @@ fastify.get('/api/admin/auth/ip-score', {
       });
       if (!merchant) {
         reply.code(404);
-        return {
-          error: createErrorResponse(
-            ErrorCodes.NOT_FOUND,
-            "Merchant not found",
-          ),
-        };
+        return createErrorResponse(
+          ErrorCodes.NOT_FOUND,
+          "Merchant not found",
+        );
       }
 
       // Check authorization: service-auth can view any merchant, JWT callers only their own
       if (!isServiceAuth && payload.merchantId !== id) {
         reply.code(403);
-        return {
-          error: createErrorResponse(
-            ErrorCodes.FORBIDDEN,
-            "You do not have access to this merchant",
-          ),
-        };
+        return createErrorResponse(
+          ErrorCodes.FORBIDDEN,
+          "You do not have access to this merchant",
+        );
       }
 
       return { data: merchant };
@@ -3334,6 +3334,7 @@ fastify.get('/api/admin/auth/ip-score', {
       if (scopedIdempotencyKey !== null) {
         const existing = await prisma.payment.findFirst({
           where: {
+            merchantId: d.merchantId,
             idempotencyKey: scopedIdempotencyKey,
             idempotencyKeyExpiresAt: { gt: new Date() },
           },
