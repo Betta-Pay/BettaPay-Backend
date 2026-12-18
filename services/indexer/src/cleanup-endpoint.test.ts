@@ -20,7 +20,7 @@ process.env.FIELD_ENCRYPTION_KEY = 'b'.repeat(32);
 
 import test from 'tape';
 
-const { env, fastify, prisma, webhookQueue } = await import('./index.js');
+const { env, fastify, prisma, webhookQueue, sharedRedis } = await import('./index.js');
 
 const RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -58,8 +58,11 @@ const original = {
   deleteMany: prisma.indexedEvent.deleteMany,
   deliveryDeleteMany: prisma.indexedEventWebhookDelivery.deleteMany,
   queryRawUnsafe: prisma.$queryRawUnsafe,
+  queryRaw: prisma.$queryRaw,
   getJobs: webhookQueue.getJobs,
   retention: env.EVENT_RETENTION_DAYS,
+  redisSet: sharedRedis.set,
+  redisEval: sharedRedis.eval,
 };
 
 function installFakes(): void {
@@ -86,10 +89,20 @@ function installFakes(): void {
     rows = rows.filter((r) => !matches(r, where));
     return { count: before - rows.length };
   }) as any;
-  prisma.$queryRawUnsafe = (async (_sql: string, cutoff: Date) => [
-    { total_bytes: BigInt(rows.filter((r) => r.indexedAt < cutoff).length * ROW_SIZE_BYTES) },
-  ]) as any;
+  // #1247: the dry-run size query is `$queryRaw` with a `Prisma.sql` tagged
+  // template now, not `$queryRawUnsafe` -- its interpolated value (the
+  // cutoff Date) is exposed on the resulting `Sql` object's `.values`.
+  prisma.$queryRaw = (async (query: { values: unknown[] }) => {
+    const cutoff = query.values[0] as Date;
+    return [{ total_bytes: BigInt(rows.filter((r) => r.indexedAt < cutoff).length * ROW_SIZE_BYTES) }];
+  }) as any;
   webhookQueue.getJobs = (async () => []) as any;
+  // #1247: a real (non-dry-run) call now acquires a Redis leader lock
+  // before deleting -- grant it unconditionally so these tests, which
+  // exercise the real HTTP route rather than calling cleanupOldEvents
+  // directly, don't need a real Redis connection.
+  sharedRedis.set = (async () => 'OK') as any;
+  sharedRedis.eval = (async () => 1) as any;
 }
 
 function restoreFakes(): void {
@@ -99,8 +112,11 @@ function restoreFakes(): void {
   prisma.indexedEvent.deleteMany = original.deleteMany;
   prisma.indexedEventWebhookDelivery.deleteMany = original.deliveryDeleteMany;
   prisma.$queryRawUnsafe = original.queryRawUnsafe;
+  prisma.$queryRaw = original.queryRaw;
   webhookQueue.getJobs = original.getJobs;
   env.EVENT_RETENTION_DAYS = original.retention;
+  sharedRedis.set = original.redisSet;
+  sharedRedis.eval = original.redisEval;
 }
 
 async function cleanup(query = ''): Promise<{ status: number; body: any }> {
@@ -261,7 +277,7 @@ test('real run skips redundant dry-run count, findFirst, and raw size queries (#
   let queryRawCalls = 0;
   const origFakeCount = prisma.indexedEvent.count;
   const origFakeFindFirst = prisma.indexedEvent.findFirst;
-  const origFakeQueryRaw = prisma.$queryRawUnsafe;
+  const origFakeQueryRaw = prisma.$queryRaw;
 
   prisma.indexedEvent.count = (async (...args: any[]) => {
     countCalls += 1;
@@ -271,7 +287,7 @@ test('real run skips redundant dry-run count, findFirst, and raw size queries (#
     findFirstCalls += 1;
     return (origFakeFindFirst as any)(...args);
   }) as any;
-  prisma.$queryRawUnsafe = (async (...args: any[]) => {
+  prisma.$queryRaw = (async (...args: any[]) => {
     queryRawCalls += 1;
     return (origFakeQueryRaw as any)(...args);
   }) as any;

@@ -9,12 +9,17 @@ test('validation: POST /api/payments validates merchantId', async (t) => {
   const { app } = await createTestApp();
   const token = generateTestJwt(app);
 
+  // #1258: merchantId is validated as a merchant identifier (what
+  // `CreateMerchantBody.id` actually is), not a Stellar address, so
+  // INVALID_STELLAR_KEY ('NOT_A_STELLAR_KEY') is actually a valid-shaped
+  // merchantId now. Use a value that fails the merchantId format itself
+  // (spaces are not a valid merchantId character).
   const res = await app.inject({
     method: 'POST',
     url: '/api/payments',
     headers: { authorization: `Bearer ${token}` },
     payload: {
-      merchantId: INVALID_STELLAR_KEY,
+      merchantId: 'not a valid merchant id',
       amount: '10.00',
       asset: 'USDC',
     },

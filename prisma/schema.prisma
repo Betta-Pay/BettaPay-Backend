@@ -160,6 +160,18 @@ model IndexedEvent {
   @@index([indexedAt])
 }
 
+// #1248: the last ledger the poll loop actually scanned up to, independent
+// of whether any `IndexedEvent` row was written for it. Deriving the resume
+// point from MAX(ledger) in IndexedEvent loses progress across a quiet
+// range with zero matching events, since nothing advances that MAX — a
+// restart then rescans the whole quiet range. A single row (id = fixed
+// "singleton"), upserted after every poll cycle.
+model IndexerCursor {
+  id                String   @id @default("singleton")
+  lastScannedLedger Int
+  updatedAt         DateTime @updatedAt
+}
+
 enum WebhookDeliveryStatus {
   pending
   delivered

@@ -44,6 +44,10 @@ function setEnv(overrides: Record<string, string | undefined>) {
 function createDiscoverStartLedger(opts: {
   getIndexFromLedger: () => string | undefined;
   getBackfill: () => number;
+  // #1248: the persisted poll cursor, checked before falling back to
+  // MAX(ledger) in IndexedEvent. Optional so existing call sites below
+  // that don't care about it can omit it (defaults to "none persisted").
+  findPersistedCursor?: () => Promise<{ lastScannedLedger: number } | null>;
   findLatestEvent: () => Promise<{ ledger: number } | null>;
   getRpcTip: () => Promise<number>;
   log: (level: string, msg: string, obj?: unknown) => void;
@@ -61,7 +65,18 @@ function createDiscoverStartLedger(opts: {
       opts.log('warn', '[Indexer] Invalid INDEX_FROM_LEDGER — ignoring', { raw: INDEX_FROM_LEDGER });
     }
 
-    // 2. Resume from latest indexed event
+    // 2. #1248: resume from the persisted poll cursor.
+    try {
+      const cursor = await opts.findPersistedCursor?.();
+      if (cursor) {
+        opts.log('info', '[Indexer] Resuming from persisted poll cursor', { ledger: cursor.lastScannedLedger });
+        return cursor.lastScannedLedger;
+      }
+    } catch (err) {
+      opts.log('warn', '[Indexer] Failed to query persisted poll cursor', { err: String(err) });
+    }
+
+    // 3. Resume from latest indexed event
     try {
       const latest = await opts.findLatestEvent();
       if (latest) {
@@ -73,7 +88,7 @@ function createDiscoverStartLedger(opts: {
       opts.log('warn', '[Indexer] Failed to query latest indexed event', { err: String(err) });
     }
 
-    // 3. Fresh deployment — start from network tip minus backfill window
+    // 4. Fresh deployment — start from network tip minus backfill window
     try {
       const tip = await opts.getRpcTip();
       const backfill = opts.getBackfill();
@@ -84,7 +99,7 @@ function createDiscoverStartLedger(opts: {
       opts.log('warn', '[Indexer] Failed to query Stellar RPC for tip — falling back to ledger 1', { err: String(err) });
     }
 
-    // 4. Fallback
+    // 5. Fallback
     opts.log('warn', '[Indexer] No indexed events and RPC unavailable — starting from ledger 1');
     return 1;
   };
@@ -159,6 +174,73 @@ test('discoverStartLedger — RPC down, but events exist → resume normally', a
 
   const result = await discover();
   t.equal(result, 2501, 'resumes from existing events even when RPC is down');
+  t.end();
+});
+
+// ── #1248: persisted poll cursor ──────────────────────────────────────────
+
+test('discoverStartLedger — persisted cursor takes priority over MAX(ledger) in IndexedEvent', async (t) => {
+  // A quiet range: the last IndexedEvent row is at 3000, but the poll loop
+  // actually scanned all the way up to 4800 (no matching events in that
+  // range). Resuming from MAX(ledger)+1 (3001) would rescan 1800 ledgers
+  // for nothing; resuming from the persisted cursor must not.
+  const discover = createDiscoverStartLedger({
+    getIndexFromLedger: () => undefined,
+    getBackfill: () => 1000,
+    findPersistedCursor: async () => ({ lastScannedLedger: 4800 }),
+    findLatestEvent: async () => ({ ledger: 3000 }),
+    getRpcTip: async () => 5000,
+    log: (level, msg, obj) => logs.push({ level, msg, obj }),
+  });
+
+  const result = await discover();
+  t.equal(result, 4800, 'resumes from the persisted cursor, not MAX(ledger)+1');
+  t.end();
+});
+
+test('discoverStartLedger — manual override still takes priority over the persisted cursor', async (t) => {
+  const discover = createDiscoverStartLedger({
+    getIndexFromLedger: () => '5000',
+    getBackfill: () => 1000,
+    findPersistedCursor: async () => ({ lastScannedLedger: 4800 }),
+    findLatestEvent: async () => ({ ledger: 3000 }),
+    getRpcTip: async () => 5000,
+    log: (level, msg, obj) => logs.push({ level, msg, obj }),
+  });
+
+  const result = await discover();
+  t.equal(result, 5000, 'operator override wins over both the persisted cursor and indexed events');
+  t.end();
+});
+
+test('discoverStartLedger — no persisted cursor yet falls back to MAX(ledger) in IndexedEvent', async (t) => {
+  // First run after this feature ships: no IndexerCursor row exists.
+  const discover = createDiscoverStartLedger({
+    getIndexFromLedger: () => undefined,
+    getBackfill: () => 1000,
+    findPersistedCursor: async () => null,
+    findLatestEvent: async () => ({ ledger: 3000 }),
+    getRpcTip: async () => 5000,
+    log: (level, msg, obj) => logs.push({ level, msg, obj }),
+  });
+
+  const result = await discover();
+  t.equal(result, 3001, 'falls back to the pre-#1248 behavior when nothing is persisted yet');
+  t.end();
+});
+
+test('discoverStartLedger — a failed cursor query falls through to MAX(ledger) in IndexedEvent', async (t) => {
+  const discover = createDiscoverStartLedger({
+    getIndexFromLedger: () => undefined,
+    getBackfill: () => 1000,
+    findPersistedCursor: async () => { throw new Error('connection refused'); },
+    findLatestEvent: async () => ({ ledger: 3000 }),
+    getRpcTip: async () => 5000,
+    log: (level, msg, obj) => logs.push({ level, msg, obj }),
+  });
+
+  const result = await discover();
+  t.equal(result, 3001, 'a DB error on the cursor query degrades to the next strategy, not a crash');
   t.end();
 });
 

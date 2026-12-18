@@ -23,7 +23,7 @@ import {
   type WebhookJobData,
 } from "@bettapay/webhook-delivery";
 import { closeWorkerWithTimeout, trackActiveJob } from "@bettapay/worker-shutdown";
-import { PrismaClient, WebhookSubscription, type Prisma } from "@prisma/client";
+import { PrismaClient, WebhookSubscription, Prisma } from "@prisma/client";
 import { rpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 import pg from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -169,6 +169,16 @@ const pollCyclesCounter = new promClient.Counter({
   labelNames: ["status"] as const,
 });
 
+// #1248: declared alongside this file's other counters — used by
+// `preparePolledEvent` (see its own doc comment) but was previously never
+// declared anywhere, a necessary prerequisite fix for the brace-nesting
+// bug this issue also required correcting (see #1238, not claimed here).
+const indexerValidationErrorsTotal = new promClient.Counter({
+  name: "indexer_validation_errors_total",
+  help: "Total events that failed schema validation, by contract and type",
+  labelNames: ["contractId", "type"] as const,
+});
+
 const metricsServer = startMetricsServer({
   appPort: PORT,
   metricsPort: env.METRICS_PORT,
@@ -195,7 +205,8 @@ const redisHealthState: import("@bettapay/validation").RedisHealthState = {
   reconnects: 0,
 };
 
-const sharedRedis = createRedisClient(env.REDIS_URL, fastify.log, {
+/** @internal exported for testing */
+export const sharedRedis = createRedisClient(env.REDIS_URL, fastify.log, {
   shared: true,
   healthState: redisHealthState,
 });
@@ -2331,6 +2342,7 @@ export async function runPollCycle(
   const getIndexFromLedger =
     deps.getIndexFromLedger ?? (() => env.INDEX_FROM_LEDGER);
 
+
   const pollStart = Date.now();
   let aborted = false;
 
@@ -2573,8 +2585,33 @@ export async function runPollCycle(
   }
 }
 
+// #1248: persists the poll loop's real scan progress after every cycle,
+// independent of whether the cycle found any matching event -- so a quiet
+// ledger range still advances the resume point `discoverStartLedger` will
+// use after a restart, instead of stalling at the last ledger that
+// actually had an event.
+/** @internal exported for testing */
+export async function persistScannedLedger(ledger: number): Promise<void> {
+  try {
+    await prisma.indexerCursor.upsert({
+      where: { id: "singleton" },
+      create: { id: "singleton", lastScannedLedger: ledger },
+      update: { lastScannedLedger: ledger },
+    });
+  } catch (err) {
+    fastify.log.warn(
+      { err: String(err), ledger },
+      "[Indexer] Failed to persist poll cursor",
+    );
+  }
+}
+
 async function pollEvents() {
   const nextDelayMs = await runPollCycle();
+  const scannedTo = getLatestLedgerCursor();
+  if (scannedTo !== undefined) {
+    await persistScannedLedger(scannedTo);
+  }
   setTimeout(pollEvents, nextDelayMs);
 }
 
@@ -2600,8 +2637,24 @@ export function buildCleanupWhere(
  * When `EVENT_RETENTION_DAYS` is 0 (the default), cleanup is disabled and the
  * function returns 0 immediately.
  */
+// #1247: the cleanup scheduler runs independently on every replica, so the
+// actual delete must be mutually exclusive across them, the same way the
+// poll loop already guards itself (`POLL_LEADER_LOCK_KEY`). The dry-run
+// preview path never reaches this lock — it's read-only, so there's
+// nothing to race.
+export const CLEANUP_LEADER_LOCK_KEY = "lock:indexer:cleanup";
+const CLEANUP_LEADER_LOCK_TTL_MS = 10 * 60 * 1000;
+
+// #1247: `webhookQueue.getJobs` previously had no bound, loading every
+// active/waiting/delayed job into memory just to read off each one's
+// event id. This caps that read; a queue deeper than this is already
+// backed up enough that cleanup should defer to the next cycle for the
+// overflow rather than hold memory proportional to the whole queue.
+const MAX_CLEANUP_ACTIVE_JOBS_CHECK = 5000;
+
 export async function cleanupOldEvents(
   dryRun?: boolean,
+  redis: PollLeaderLockClient = sharedRedis,
 ): Promise<number | CleanupDryRunResult> {
   const retentionDays = env.EVENT_RETENTION_DAYS;
   const where = buildCleanupWhere(retentionDays, new Date());
@@ -2624,9 +2677,12 @@ export async function cleanupOldEvents(
         orderBy: { indexedAt: "asc" },
         select: { indexedAt: true },
       }),
-      prisma.$queryRawUnsafe<Array<{ total_bytes: bigint }>>(
-        `SELECT COALESCE(SUM(pg_column_size(t.*)), 0) as total_bytes FROM "IndexedEvent" t WHERE t."indexedAt" < $1`,
-        where.indexedAt.lt,
+      // #1247: `$queryRaw` with a tagged template (not `$queryRawUnsafe`)
+      // — Prisma parameterizes the interpolated value itself, the same
+      // protection `$queryRawUnsafe`'s separate `$1` argument already had,
+      // but through the typed, non-"unsafe"-named API.
+      prisma.$queryRaw<Array<{ total_bytes: bigint }>>(
+        Prisma.sql`SELECT COALESCE(SUM(pg_column_size(t.*)), 0) as total_bytes FROM "IndexedEvent" t WHERE t."indexedAt" < ${where.indexedAt.lt}`,
       ),
     ]);
     const totalSizeBytes = Number(sizeResult[0]?.total_bytes ?? 0);
@@ -2638,24 +2694,65 @@ export async function cleanupOldEvents(
     };
   }
 
-  // Issue 507: Skip cleanup for entries with active webhook jobs
-  const jobs = await webhookQueue.getJobs(["active", "waiting", "delayed"]);
-  const activeEventIds = jobs
-    .map((j) => (j.data as any)?.event?.id)
-    .filter((id) => typeof id === "string");
-
-  if (activeEventIds.length > 0) {
-    (where as any).id = { notIn: activeEventIds };
+  // #1247: only one replica may run the actual delete at a time.
+  const lockToken = crypto.randomUUID();
+  let lockAcquired = false;
+  try {
+    const res = await redis.set(
+      CLEANUP_LEADER_LOCK_KEY,
+      lockToken,
+      "PX",
+      CLEANUP_LEADER_LOCK_TTL_MS,
+      "NX",
+    );
+    lockAcquired = res === "OK";
+  } catch (lockErr) {
+    fastify.log.warn(
+      { err: lockErr },
+      "[Indexer] Failed to acquire cleanup leader lock — skipping this cycle",
+    );
+    return 0;
+  }
+  if (!lockAcquired) {
+    fastify.log.info(
+      "[Indexer] Cleanup already running on another replica — skipping this cycle",
+    );
+    return 0;
   }
 
-  // IndexedEventWebhookDelivery.indexedEventId has no FK/cascade to
-  // IndexedEvent (#1246) — deleted in batches, and before the events
-  // themselves, so an interrupted cleanup never leaves a delivery row
-  // pointing at an id that's already gone.
-  await deleteOrphanedWebhookDeliveriesFor(where);
+  try {
+    // Issue 507: Skip cleanup for entries with active webhook jobs
+    const jobs = await webhookQueue.getJobs(
+      ["active", "waiting", "delayed"],
+      0,
+      MAX_CLEANUP_ACTIVE_JOBS_CHECK - 1,
+    );
+    const activeEventIds = jobs
+      .map((j) => (j.data as any)?.event?.id)
+      .filter((id) => typeof id === "string");
 
-  const { count } = await prisma.indexedEvent.deleteMany({ where });
-  return count;
+    if (activeEventIds.length > 0) {
+      (where as any).id = { notIn: activeEventIds };
+    }
+
+    // IndexedEventWebhookDelivery.indexedEventId has no FK/cascade to
+    // IndexedEvent (#1246) — deleted in batches, and before the events
+    // themselves, so an interrupted cleanup never leaves a delivery row
+    // pointing at an id that's already gone.
+    await deleteOrphanedWebhookDeliveriesFor(where);
+
+    const { count } = await prisma.indexedEvent.deleteMany({ where });
+    return count;
+  } finally {
+    await redis
+      .eval(RELEASE_POLL_LOCK_SCRIPT, 1, CLEANUP_LEADER_LOCK_KEY, lockToken)
+      .catch((releaseErr) => {
+        fastify.log.warn(
+          { err: releaseErr },
+          "[Indexer] Failed to release cleanup leader lock",
+        );
+      });
+  }
 }
 
 /** @internal exported for testing only */
@@ -2749,6 +2846,11 @@ export function startCleanupScheduler(): void {
       () => void runCleanupJob(),
       24 * 60 * 60 * 1000,
     );
+    // #1247: an un-ref'd timer never keeps the process alive on its own,
+    // so a clean shutdown doesn't have to wait a possible 24h for this
+    // one to fire (or depend on `stopCleanupScheduler` always being
+    // reached) just to let the event loop drain.
+    cleanupInterval.unref?.();
   }
 }
 
@@ -2765,9 +2867,11 @@ export function stopCleanupScheduler(): void {
  *
  * Priority:
  *   1. INDEX_FROM_LEDGER env var (manual override)
- *   2. Latest indexed event ledger + 1 (resume where we left off)
- *   3. Network tip - INITIAL_BACKFILL_LEDGERS (fresh deployment)
- *   4. Ledger 1 (RPC failure fallback)
+ *   2. #1248: persisted poll cursor (resume exactly where the last poll
+ *      cycle left off, including across quiet ledger ranges)
+ *   3. Latest indexed event ledger + 1 (fallback for no persisted cursor)
+ *   4. Network tip - INITIAL_BACKFILL_LEDGERS (fresh deployment)
+ *   5. Ledger 1 (RPC failure fallback)
  */
 export async function discoverStartLedger(): Promise<number> {
   // 1. Manual override
@@ -2786,7 +2890,31 @@ export async function discoverStartLedger(): Promise<number> {
     );
   }
 
-  // 2. Resume from latest indexed event
+  // 2. #1248: resume from the persisted poll cursor. This tracks how far
+  // the poll loop actually scanned, independent of whether any matching
+  // event was ever written -- unlike step 3 below (MAX(ledger) in
+  // IndexedEvent), which stalls across a quiet range with zero matching
+  // events and would otherwise rescan that whole range after a restart.
+  try {
+    const cursor = await prisma.indexerCursor.findUnique({
+      where: { id: "singleton" },
+    });
+    if (cursor) {
+      fastify.log.info(
+        { ledger: cursor.lastScannedLedger },
+        "[Indexer] Resuming from persisted poll cursor",
+      );
+      return cursor.lastScannedLedger;
+    }
+  } catch (err) {
+    fastify.log.warn(
+      { err: String(err) },
+      "[Indexer] Failed to query persisted poll cursor",
+    );
+  }
+
+  // 3. Resume from latest indexed event (fallback for a deployment with no
+  // persisted cursor yet, e.g. its first run after this feature shipped).
   try {
     const latest = await prisma.indexedEvent.findFirst({
       orderBy: { ledger: "desc" },
@@ -2807,7 +2935,7 @@ export async function discoverStartLedger(): Promise<number> {
     );
   }
 
-  // 3. Fresh deployment — start from network tip minus backfill window
+  // 4. Fresh deployment — start from network tip minus backfill window
   try {
     const tip = await server.getLatestLedger();
     const backfill = env.INITIAL_BACKFILL_LEDGERS;
@@ -2824,7 +2952,7 @@ export async function discoverStartLedger(): Promise<number> {
     );
   }
 
-  // 4. Fallback
+  // 5. Fallback
   fastify.log.warn(
     "[Indexer] No indexed events and RPC unavailable — starting from ledger 1",
   );
