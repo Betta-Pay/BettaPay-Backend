@@ -23,6 +23,7 @@ services:
       targetMemoryPercent: 60
     healthCheckPath: /api/health
     buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    preDeployCommand: pnpm exec prisma migrate deploy
     startCommand: pnpm --filter api-gateway start
     envVars:
       - key: NODE_VERSION
@@ -93,6 +94,7 @@ services:
     # private services still expose GET /api/health for internal monitoring.
     healthCheckPath: /api/health
     buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    preDeployCommand: pnpm exec prisma migrate deploy
     startCommand: pnpm --filter fx-engine start
     envVars:
       - key: NODE_VERSION
@@ -127,6 +129,7 @@ services:
       targetMemoryPercent: 70
     healthCheckPath: /api/health
     buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    preDeployCommand: pnpm exec prisma migrate deploy
     startCommand: pnpm --filter settlement-engine start
     envVars:
       - key: NODE_VERSION
@@ -175,6 +178,7 @@ services:
     #   targetMemoryPercent: 70
     healthCheckPath: /api/health
     buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    preDeployCommand: pnpm exec prisma migrate deploy
     startCommand: pnpm --filter indexer start
     envVars:
       - key: NODE_VERSION

@@ -48,6 +48,7 @@ model Merchant {
   kycStatus   KycStatus      @default(unverified)
   payments    Payment[]
   settlements Settlement[]
+  webhookSubscriptions WebhookSubscription[]
 
   @@unique([ownerId])
   @@index([status])
@@ -64,9 +65,10 @@ model Payment {
   reference               String?
   createdAt               DateTime      @default(now())
   // Idempotency support: optional client-supplied key with 24-hour TTL.
-  // The @unique constraint is the database-level race guard that prevents
-  // duplicate creation even under concurrent requests.
-  idempotencyKey          String?       @unique
+  // Uniqueness is scoped per merchant (see @@unique below) so the same key
+  // may be reused by different merchants; the composite constraint is the
+  // database-level race guard that prevents duplicate creation.
+  idempotencyKey          String?
   idempotencyKeyExpiresAt DateTime?
   // FX conversion metadata (populated when convertTo is supplied at creation)
   convertTo               String?
@@ -75,6 +77,7 @@ model Payment {
   fxQuoteId               String?
   fxQuoteExpiresAt        DateTime?
 
+  @@unique([merchantId, idempotencyKey])
   @@index([merchantId, createdAt(sort: Desc)])
   @@index([merchantId, status, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
@@ -107,9 +110,14 @@ model Settlement {
   batch                   SettlementBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
   initiatedAt             DateTime         @default(now())
   completedAt             DateTime?
-  // Atomic idempotency guard: unique constraint prevents duplicate settlements
-  // under concurrent requests even if Redis SET NX is unavailable (#240).
-  idempotencyKey          String?          @unique
+  // #1263 — timestamp when the settlement entered 'processing' and the
+  // on-chain transaction hash once the Soroban call was submitted.
+  processingStartedAt     DateTime?
+  txHash                  String?
+  // Atomic idempotency guard: uniqueness is scoped per merchant (see @@unique
+  // below) so duplicate settlements are prevented under concurrent requests
+  // even if Redis SET NX is unavailable (#240).
+  idempotencyKey          String?
   idempotencyKeyExpiresAt DateTime?
   // Fee audit snapshot — records the exact fee parameters used at settlement
   // time for forensic analysis of historical fees (#330).
@@ -126,6 +134,7 @@ model Settlement {
   // update so concurrent writers cannot silently overwrite each other.
   version                 Int              @default(0)
 
+  @@unique([merchantId, idempotencyKey])
   @@index([initiatedAt(sort: Desc)])
   @@index([merchantId, initiatedAt(sort: Desc)])
   @@index([merchantId, status, initiatedAt(sort: Desc)])
@@ -147,6 +156,7 @@ model IndexedEvent {
   validationError String?
   ledger          Int
   indexedAt       DateTime @default(now())
+  webhookDeliveries IndexedEventWebhookDelivery[]
 
   // The Prisma schema DSL cannot express NULLS NOT DISTINCT, but the actual
   // Postgres index (see migration 20260901000000_dedupe_null_stellarid_indexed_events,
@@ -181,6 +191,11 @@ model IndexedEventWebhookDelivery {
   lastError      String?
   processedAt    DateTime?
   createdAt      DateTime              @default(now())
+  // #1263 — foreign keys back to the source event and the subscription.
+  // onDelete: Cascade so pruning an IndexedEvent (or subscription) removes
+  // its queued deliveries instead of leaving orphaned rows.
+  indexedEvent   IndexedEvent          @relation(fields: [indexedEventId], references: [id], onDelete: Cascade)
+  subscription   WebhookSubscription    @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
 
   @@unique([indexedEventId, subscriptionId])
   @@index([status, createdAt])
@@ -199,6 +214,9 @@ model WebhookSubscription {
   lastTestedAt       DateTime?
   lastTestStatus     String?
   lastTestStatusCode Int?
+  // #1263 — optional FK to the owning merchant; unlink (SET NULL) on delete.
+  merchant           Merchant? @relation(fields: [merchantId], references: [id], onDelete: SetNull)
+  deliveries         IndexedEventWebhookDelivery[]
 }
 
 model AuditLog {
@@ -241,4 +259,14 @@ model SettlementBatch {
   createdAt   DateTime     @default(now())
   processedAt DateTime?
   settlements Settlement[]
+}
+
+// #1263 — Persistent indexer progress cursor. Tracks the last indexed ledger
+// for a contract so the indexer can resume after restarts instead of
+// rescanning from the beginning.
+model IndexerCursor {
+  id         String   @id @default(cuid())
+  contractId String   @unique
+  lastLedger Int      @default(0)
+  updatedAt  DateTime @updatedAt
 }
