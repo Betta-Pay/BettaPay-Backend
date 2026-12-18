@@ -2,6 +2,10 @@
  * Issue #1064 — Redact signingSecret before persisting failed jobs to
  * dead-letter storage, and re-fetch/decrypt it from the subscription record
  * during dead-letter replay.
+ *
+ * Issue #1241 — archiving moved from the indexer's own "failed" listener to
+ * createWebhookWorker's built-in `deadLetterQueue` option, so this no longer
+ * duplicates logic the shared @bettapay/webhook-delivery package already has.
  */
 
 process.env.NODE_ENV = 'test';
@@ -64,7 +68,7 @@ test('#1064: buildDeadLetterPayload strips signingSecret while preserving delive
   t.end();
 });
 
-test('#1064: webhookWorker failed handler persists dead-letter record without signingSecret', async (t) => {
+test('#1064/#1241: webhookWorker failed handler (wired via createWebhookWorker\'s deadLetterQueue option) persists a dead-letter record without signingSecret', async (t) => {
   const originalDlqAdd = dlqQueue.add;
   let capturedName: string | undefined;
   let capturedData: Record<string, unknown> | undefined;
@@ -92,7 +96,10 @@ test('#1064: webhookWorker failed handler persists dead-letter record without si
     webhookWorker.emit('failed', failedJob as any, new Error('connect ETIMEDOUT'));
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    t.equal(capturedName, 'failed-delivery', 'failed job was enqueued to dead-letter queue');
+    // #1241: archived via the shared @bettapay/webhook-delivery package's
+    // built-in deadLetterQueue handler (job name 'dead-letter'), not the
+    // indexer's own former re-implementation.
+    t.equal(capturedName, 'dead-letter', 'failed job was enqueued to dead-letter queue');
     t.ok(capturedData, 'dead-letter payload was captured');
     t.equal('signingSecret' in (capturedData ?? {}), false, 'signingSecret is omitted from DLQ record');
     t.equal(
