@@ -54,7 +54,9 @@ function matches(row: Row, where: any): boolean {
 const original = {
   count: prisma.indexedEvent.count,
   findFirst: prisma.indexedEvent.findFirst,
+  findMany: prisma.indexedEvent.findMany,
   deleteMany: prisma.indexedEvent.deleteMany,
+  deliveryDeleteMany: prisma.indexedEventWebhookDelivery.deleteMany,
   queryRawUnsafe: prisma.$queryRawUnsafe,
   getJobs: webhookQueue.getJobs,
   retention: env.EVENT_RETENTION_DAYS,
@@ -71,6 +73,14 @@ function installFakes(): void {
       .sort((a, b) => a.indexedAt.getTime() - b.indexedAt.getTime())[0];
     return found ? { indexedAt: found.indexedAt } : null;
   }) as any;
+  // #1246 — deleteOrphanedWebhookDeliveriesFor pages through matching rows
+  // via findMany before the real deleteMany below removes them.
+  prisma.indexedEvent.findMany = (async ({ where, skip = 0, take }: any) =>
+    rows
+      .filter((r) => matches(r, where))
+      .slice(skip, take !== undefined ? skip + take : undefined)
+      .map((r) => ({ id: r.id }))) as any;
+  prisma.indexedEventWebhookDelivery.deleteMany = (async () => ({ count: 0 })) as any;
   prisma.indexedEvent.deleteMany = (async ({ where }: any) => {
     const before = rows.length;
     rows = rows.filter((r) => !matches(r, where));
@@ -85,7 +95,9 @@ function installFakes(): void {
 function restoreFakes(): void {
   prisma.indexedEvent.count = original.count;
   prisma.indexedEvent.findFirst = original.findFirst;
+  prisma.indexedEvent.findMany = original.findMany;
   prisma.indexedEvent.deleteMany = original.deleteMany;
+  prisma.indexedEventWebhookDelivery.deleteMany = original.deliveryDeleteMany;
   prisma.$queryRawUnsafe = original.queryRawUnsafe;
   webhookQueue.getJobs = original.getJobs;
   env.EVENT_RETENTION_DAYS = original.retention;

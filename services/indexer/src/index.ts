@@ -77,7 +77,7 @@ import { buildPaginationMeta } from "@bettapay/shared-types";
 import type { EventType, CleanupDryRunResult } from "@bettapay/validation";
 import * as promClient from "prom-client";
 
-export const env = validateEnvOrExit(process.env);
+export const env = validateEnvOrExit(process.env, undefined, "indexer");
 const PORT = Number(process.env.PORT ?? "3003");
 const startTime = Date.now();
 const SERVICE_VERSION = readServiceVersion(import.meta.url);
@@ -1717,6 +1717,28 @@ fastify.post(
     const { url, merchantId, signingSecret, headers } = WebhookBody.parse(
       request.body,
     );
+
+    // #1245 — WebhookUrlSchema only checks the hostname string pattern (and
+    // only in production). Reuse the same full DNS-resolving SSRF check the
+    // test-ping endpoint already applies (#900/#1079) so registration can't
+    // be used to point a webhook at a private, loopback, link-local, or
+    // cloud-metadata target via DNS rebinding or an IPv4-mapped IPv6
+    // literal. There is no host allowlist for registration itself (any
+    // public host is a legitimate webhook target), so "*" is passed to
+    // satisfy validateWebhookTestTarget's allowlist check without
+    // restricting which public hosts may be registered.
+    const targetValidation = await validateWebhookTestTarget(url, ["*"]);
+    if (!targetValidation.allowed) {
+      return reply.code(400).send(
+        createErrorResponse(
+          ErrorCodes.VALIDATION_ERROR,
+          targetValidation.reason ?? "Webhook URL is not allowed",
+          undefined,
+          request.id,
+        ),
+      );
+    }
+
     // Standard UUID v4, not the legacy "wh_"-prefixed id — the gateway
     // validates subscriptionId as a UUID (#1242).
     const id = crypto.randomUUID();
@@ -2626,8 +2648,53 @@ export async function cleanupOldEvents(
     (where as any).id = { notIn: activeEventIds };
   }
 
+  // IndexedEventWebhookDelivery.indexedEventId has no FK/cascade to
+  // IndexedEvent (#1246) — deleted in batches, and before the events
+  // themselves, so an interrupted cleanup never leaves a delivery row
+  // pointing at an id that's already gone.
+  await deleteOrphanedWebhookDeliveriesFor(where);
+
   const { count } = await prisma.indexedEvent.deleteMany({ where });
   return count;
+}
+
+/** @internal exported for testing only */
+export const WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE = 500;
+
+/**
+ * Deletes every IndexedEventWebhookDelivery row whose indexedEventId matches
+ * an IndexedEvent about to be pruned by `where`, in fixed-size batches so a
+ * large retention sweep never issues one unbounded delete.
+ *
+ * @internal exported for testing only
+ */
+export async function deleteOrphanedWebhookDeliveriesFor(
+  where: Prisma.IndexedEventWhereInput,
+): Promise<number> {
+  let totalDeleted = 0;
+  let skip = 0;
+  for (;;) {
+    // The matching IndexedEvent rows are not deleted until after this loop
+    // finishes, so the underlying set is stable across pages and offset
+    // paging here is safe (unlike a scan interleaved with deletes).
+    const page = await prisma.indexedEvent.findMany({
+      where,
+      select: { id: true },
+      orderBy: { id: "asc" },
+      skip,
+      take: WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE,
+    });
+    if (page.length === 0) break;
+    skip += page.length;
+
+    const { count } = await prisma.indexedEventWebhookDelivery.deleteMany({
+      where: { indexedEventId: { in: page.map((e) => e.id) } },
+    });
+    totalDeleted += count;
+
+    if (page.length < WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE) break;
+  }
+  return totalDeleted;
 }
 
 export async function runCleanupJob(data?: {

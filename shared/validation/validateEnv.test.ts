@@ -254,3 +254,61 @@ test('validateEnv rejects non-positive or invalid BULLMQ_WAITING_DEGRADED_THRESH
     );
   }
 });
+
+// #1254 — GOOGLE_CLIENT_ID (and any future service-specific key) is only
+// required for the service that actually reads it.
+test('validateEnv does not require GOOGLE_CLIENT_ID for fx-engine, settlement-engine, or indexer', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  for (const service of ['fx-engine', 'settlement-engine', 'indexer'] as const) {
+    assert.doesNotThrow(() => validateEnv(withoutGoogleClientId, service));
+  }
+});
+
+test('validateEnv still requires GOOGLE_CLIENT_ID for api-gateway', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  assert.throws(
+    () => validateEnv(withoutGoogleClientId, 'api-gateway'),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /GOOGLE_CLIENT_ID: is required for api-gateway/);
+      return true;
+    },
+  );
+});
+
+test('validateEnv defaults to the api-gateway (strictest) requirements when service is omitted', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  assert.throws(() => validateEnv(withoutGoogleClientId));
+});
+
+test('validateEnvOrExit passes the service through to validateEnv, so fx-engine starts cleanly without GOOGLE_CLIENT_ID', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  const errors: string[] = [];
+
+  const result = validateEnvOrExit(
+    withoutGoogleClientId,
+    { error: (_obj, msg) => errors.push(msg) },
+    'fx-engine',
+  );
+
+  assert.deepEqual(errors, []);
+  assert.equal(result.DATABASE_URL, withoutGoogleClientId.DATABASE_URL);
+});
+
+test('validateEnvOrExit logs and exits for api-gateway when GOOGLE_CLIENT_ID is missing', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  const errors: string[] = [];
+  const originalExit = process.exit;
+  (process as unknown as { exit: (code?: number) => never }).exit = ((code?: number) => {
+    throw new Error(`process.exit(${code})`);
+  }) as never;
+  try {
+    assert.throws(() =>
+      validateEnvOrExit(withoutGoogleClientId, { error: (_obj, msg) => errors.push(msg) }, 'api-gateway'),
+    );
+  } finally {
+    process.exit = originalExit;
+  }
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /GOOGLE_CLIENT_ID: is required for api-gateway/);
+});
