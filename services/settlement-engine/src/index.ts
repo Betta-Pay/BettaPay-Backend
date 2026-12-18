@@ -235,6 +235,23 @@ const redis = createRedisClient(env.REDIS_URL, fastify.log, {
 });
 merchantCache.attachRedis(redis);
 
+// BullMQ Workers issue blocking commands and must not share the queue's
+// ioredis client, which runs with enableOfflineQueue: false and would stall
+// during a reconnect. Each Worker gets its own dedicated connection with the
+// options BullMQ expects: maxRetriesPerRequest: null and enableReadyCheck:
+// false (#1236).
+type WorkerRedisConnection = ReturnType<typeof createRedisClient>;
+const workerRedisConnections: WorkerRedisConnection[] = [];
+
+function createWorkerRedisConnection(): WorkerRedisConnection {
+  const connection = createRedisClient(env.REDIS_URL, fastify.log, {
+    maxRetriesPerRequest: null,
+    enableReadyCheck: false,
+  });
+  workerRedisConnections.push(connection);
+  return connection;
+}
+
 // Placeholder for settlement reaper stop function (defined during start())
 let stopReaper: (() => Promise<void>) | null = null;
 
@@ -247,6 +264,7 @@ fastify.addHook('onClose', async () => {
       fastify.log.error({ err }, 'Error stopping settlement reaper');
     }
   }
+  await Promise.all(workerRedisConnections.map((c) => c.quit().catch(() => {})));
   await redis.quit().catch(() => {});
 });
 
@@ -2087,7 +2105,7 @@ const batchWorker = new Worker(
       throw error;
     }
   },
-  { connection: redis, concurrency: 1 }
+  { connection: createWorkerRedisConnection(), concurrency: 1 }
 );
 
 batchWorker.on('completed', (job) => {
@@ -2256,6 +2274,9 @@ export async function closeTestResources(): Promise<void> {
   await step('settlementDLQ', () => settlementDLQ.close());
   await step('batchQueue', () => batchQueue.close());
   await step('webhookQueue', () => webhookQueue.close());
+  await step('workerRedisConnections', () =>
+    Promise.all(workerRedisConnections.map((c) => c.quit().catch(() => {}))),
+  );
   await step('redis', () => redis.quit());
   redis.disconnect();
   await step('prisma', () => prisma.$disconnect());

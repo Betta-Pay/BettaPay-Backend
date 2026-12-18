@@ -1000,7 +1000,7 @@ export async function dispatchPendingWebhookDeliveries(
       try {
         const claimed = await store.updateMany({
           where: { id: delivery.id, status: "pending" },
-          data: { status: "processed", processedAt: new Date() },
+          data: { status: "delivered", processedAt: new Date() },
         });
         claimedCount = claimed.count;
       } catch (err) {
@@ -1044,7 +1044,7 @@ export async function dispatchPendingWebhookDeliveries(
       } catch (err) {
         await store
           .updateMany({
-            where: { id: delivery.id, status: "processed" },
+            where: { id: delivery.id, status: "delivered" },
             data: { status: "pending", processedAt: null },
           })
           .catch(() => {});
@@ -1219,7 +1219,7 @@ export async function flushIndexedEvents(
   if (deliverableRecords.length > 0) {
     const subs = await loadWebhookSubscriptions();
     if (subs.length) {
-      const deliveries = records.flatMap((record) =>
+      const deliveries = deliverableRecords.flatMap((record) =>
         subs.map((sub) => ({
           id: `whd_${crypto.randomUUID().replace(/-/g, "")}`,
           indexedEventId: record.id,
