@@ -105,7 +105,12 @@ export async function reapStuckSettlements(
       if (claimed.count !== 1) continue; // another run already reaped it
 
       try {
-        await queue.add('process-settlement', { id: row.id });
+        await queue.add('process-settlement', {
+          id: row.id,
+          merchantId: row.merchantId,
+          grossAmount: row.grossAmount,
+          asset: row.asset,
+        });
         attempts.set(row.id, currentAttempts + 1);
         settlementReapedCounter.inc();
         reapedCount++;
