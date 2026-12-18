@@ -2,9 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateEnv, validateEnvOrExit } from './index.js';
 
-// Valid Stellar C-strkeys (C + 55 chars from A-Z,2-7 = 56 total)
+// Valid Stellar C-strkey (C + 55 chars from A-Z,2-7 = 56 total)
 const VALID_CONTRACT_ID = 'C' + 'A'.repeat(55);
-const VALID_CONTRACT_ID_2 = 'C' + 'B'.repeat(55);
+
+// #1252: GOVERNANCE_CONTRACT_ID/ADMIN_ADDRESS/ADMIN_SECRET are validated in
+// production via the real checksummed StrKey check (matching the existing
+// validateStellarAddress convention for G-addresses), not just format —
+// so these fixtures must be genuinely valid strkeys, not repeated
+// characters. Generated once (fixed payload bytes), not derived at runtime.
+const VALID_GOVERNANCE_CONTRACT_ID =
+  'CAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDB3V';
+const VALID_ADMIN_ADDRESS =
+  'GAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTHCM6';
+const VALID_ADMIN_SECRET =
+  'SBCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEJ5R7';
 
 function validEnv(overrides: Record<string, string> = {}): Record<string, string> {
   return {
@@ -14,9 +25,9 @@ function validEnv(overrides: Record<string, string> = {}): Record<string, string
     INTER_SERVICE_SECRET: 'a'.repeat(16),
     DATABASE_URL: 'postgres://user:pass@localhost:5432/db',
     SETTLEMENT_CONTRACT_ID: VALID_CONTRACT_ID,
-    GOVERNANCE_CONTRACT_ID: VALID_CONTRACT_ID_2,
-    ADMIN_ADDRESS: 'GADMIN',
-    ADMIN_SECRET: 'SADMIN',
+    GOVERNANCE_CONTRACT_ID: VALID_GOVERNANCE_CONTRACT_ID,
+    ADMIN_ADDRESS: VALID_ADMIN_ADDRESS,
+    ADMIN_SECRET: VALID_ADMIN_SECRET,
     FIELD_ENCRYPTION_KEY: 'b'.repeat(32),
     ...overrides,
   };
@@ -179,6 +190,82 @@ test('validateEnv in production succeeds with a strong, complex secret', () => {
   const strongSecret = 'P@ssw0rd123_Very_Strong_And_Complex_Key!';
   const env = validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', JWT_SECRET: strongSecret }));
   assert.equal(env.JWT_SECRET, strongSecret);
+});
+
+// #1252 — a bare min(1) check let placeholders like "GA_TEST" pass. These
+// confirm the real (checksummed) strkey format is enforced in production.
+test('validateEnv in production throws for a placeholder GOVERNANCE_CONTRACT_ID', () => {
+  assert.throws(
+    () =>
+      validateEnv(
+        validEnv({
+          NODE_ENV: 'production',
+          ALLOWED_ORIGINS: 'https://localhost:3000',
+          GOVERNANCE_CONTRACT_ID: 'GA_TEST',
+        }),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(
+        error.message,
+        /GOVERNANCE_CONTRACT_ID must be a valid Soroban contract strkey/,
+      );
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production throws for a placeholder ADMIN_ADDRESS', () => {
+  assert.throws(
+    () =>
+      validateEnv(
+        validEnv({
+          NODE_ENV: 'production',
+          ALLOWED_ORIGINS: 'https://localhost:3000',
+          ADMIN_ADDRESS: 'GA_TEST',
+        }),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(
+        error.message,
+        /ADMIN_ADDRESS must be a valid Stellar Ed25519 public key/,
+      );
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production throws for a placeholder ADMIN_SECRET', () => {
+  assert.throws(
+    () =>
+      validateEnv(
+        validEnv({
+          NODE_ENV: 'production',
+          ALLOWED_ORIGINS: 'https://localhost:3000',
+          ADMIN_SECRET: 'SA_TEST',
+        }),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(
+        error.message,
+        /ADMIN_SECRET must be a valid Stellar Ed25519 secret seed/,
+      );
+      return true;
+    },
+  );
+});
+
+test('validateEnv does not enforce strkey format for GOVERNANCE_CONTRACT_ID/ADMIN_ADDRESS/ADMIN_SECRET outside production', () => {
+  const env = validateEnv(
+    validEnv({
+      GOVERNANCE_CONTRACT_ID: 'GA_TEST',
+      ADMIN_ADDRESS: 'GA_TEST',
+      ADMIN_SECRET: 'SA_TEST',
+    }),
+  );
+  assert.equal(env.GOVERNANCE_CONTRACT_ID, 'GA_TEST');
 });
 
 test('validateEnv accepts default settlement batching env values', () => {

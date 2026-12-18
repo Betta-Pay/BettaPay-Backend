@@ -20,6 +20,16 @@ export function validateStellarAddress(address: string): boolean {
 }
 export const validateStellarPublicKey = validateStellarAddress;
 
+/** Validates a Soroban contract strkey (C...), e.g. SETTLEMENT_CONTRACT_ID / GOVERNANCE_CONTRACT_ID. */
+export function validateStellarContractId(contractId: string): boolean {
+  return StrKey.isValidContract(contractId);
+}
+
+/** Validates an Ed25519 secret seed strkey (S...). Never log the input on failure. */
+export function validateStellarSecretKey(secretKey: string): boolean {
+  return StrKey.isValidEd25519SecretSeed(secretKey);
+}
+
 export function validateTransactionHash(hash: string): boolean {
   return /^[0-9a-fA-F]{64}$/.test(hash);
 }

@@ -4,6 +4,11 @@ import { randomUUID } from 'crypto';
 import { FastifyRequest } from 'fastify';
 import { resolveAllowedOrigins } from './cors.js';
 import { createValidationContext } from './envAwareSchema.js';
+import {
+  validateStellarContractId,
+  validateStellarPublicKey,
+  validateStellarSecretKey,
+} from '@bettapay/stellar-utils';
 
 export * from './schemas.js';
 export * from './currency.js';
@@ -642,6 +647,42 @@ export const EnvSchema = z
           message:
             "JWT_SECRET is too weak: must include a mix of uppercase letters, lowercase letters, and digits or special characters",
           path: ["JWT_SECRET"],
+        });
+      }
+
+      // #1252: min(1) alone lets a placeholder like "GA_TEST" pass. Reject
+      // anything that isn't a well-formed Stellar strkey of the expected
+      // kind before a service ever starts in production.
+      if (!validateStellarContractId(data.SETTLEMENT_CONTRACT_ID)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "SETTLEMENT_CONTRACT_ID must be a valid Soroban contract strkey (C...) in production",
+          path: ["SETTLEMENT_CONTRACT_ID"],
+        });
+      }
+      if (!validateStellarContractId(data.GOVERNANCE_CONTRACT_ID)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "GOVERNANCE_CONTRACT_ID must be a valid Soroban contract strkey (C...) in production",
+          path: ["GOVERNANCE_CONTRACT_ID"],
+        });
+      }
+      if (!validateStellarPublicKey(data.ADMIN_ADDRESS)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "ADMIN_ADDRESS must be a valid Stellar Ed25519 public key (G...) in production",
+          path: ["ADMIN_ADDRESS"],
+        });
+      }
+      if (!validateStellarSecretKey(data.ADMIN_SECRET)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "ADMIN_SECRET must be a valid Stellar Ed25519 secret seed (S...) in production",
+          path: ["ADMIN_SECRET"],
         });
       }
     }
