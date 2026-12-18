@@ -93,6 +93,7 @@ import {
 import {
   CreateMerchantBody,
   CreatePaymentBody,
+  StellarAddressSchema,
   AMOUNT_PRECISION_ERROR,
   CreateSettlementBody,
   CreateSupportedAssetBody,
@@ -119,6 +120,8 @@ import {
   registerServiceAuth,
   createAdminApiKeyAuth,
   createAuditLogger,
+  getClientIp,
+  parseTrustedProxyCount,
   timingSafeStrEqual,
   clearSharedRedisClients,
   type AuditLogRequestLike,
@@ -875,6 +878,7 @@ export function normalizeAndValidateEmail(
 
 export function buildApp(opts: AppOptions = {}) {
   const fastify = Fastify({
+    trustProxy: parseTrustedProxyCount(String(env.TRUSTED_PROXY_COUNT)),
     logger:
       opts.logger !== undefined
         ? opts.logger
@@ -1586,7 +1590,7 @@ export function buildApp(opts: AppOptions = {}) {
     // Route pattern (e.g. "/api/auth/refresh") rather than the raw URL, so
     // rejections group by endpoint and no query-string credential is stored.
     const path = request.routeOptions?.url ?? request.url.split("?")[0];
-    const ipReputationScore = await getAuthIpScore(request.ip);
+    const ipReputationScore = await getAuthIpScore(getClientIp(request));
 
     await logAuditEvent(
       "auth.rejected",
@@ -1718,11 +1722,11 @@ export function buildApp(opts: AppOptions = {}) {
   ): Promise<FastifyReply | void> {
     let score = 0;
     try {
-      score = await getAuthIpScore(request.ip);
+      score = await getAuthIpScore(getClientIp(request));
     } catch (err) {
       // Redis is unavailable — cannot verify reputation, so allow the request.
       request.log.warn(
-        { err: (err as Error).message, ip: request.ip },
+        { err: (err as Error).message, ip: getClientIp(request) },
         "Auth IP reputation check skipped (Redis unavailable)",
       );
     }
@@ -1743,13 +1747,13 @@ export function buildApp(opts: AppOptions = {}) {
   async function recordAuthIpFailure(
     request: FastifyRequest,
   ): Promise<void> {
-    await updateAuthIpScore(request.ip, 1);
+    await updateAuthIpScore(getClientIp(request), 1);
   }
 
   async function recordAuthIpSuccess(
     request: FastifyRequest,
   ): Promise<void> {
-    await updateAuthIpScore(request.ip, -1);
+    await updateAuthIpScore(getClientIp(request), -1);
   }
 
   async function isJtiRevoked(jti: string): Promise<boolean> {
@@ -2231,8 +2235,10 @@ fastify.get('/api/admin/auth/ip-score', {
   }
 
   const LegacyWalletVerifyBody = z.object({
-    address: z.string().min(1, "address is required"),
+    address: StellarAddressSchema,
     signature: z.string().min(1, "signature is required"),
+    nonce: z.string().min(1).optional(),
+    challenge: z.string().min(1).optional(),
   });
 
   fastify.post<{ Body: WalletVerifyRouteBody }>(
@@ -2327,22 +2333,19 @@ fastify.get('/api/admin/auth/ip-score', {
 
       const challengeInfo = consumed.challenge;
 
-      try {
-        const keypair = Keypair.fromPublicKey(d.address);
-        const isValid = keypair.verify(
-          Buffer.from(challengeInfo.challenge),
-          Buffer.from(d.signature, "hex"),
-        );
-        if (!isValid) {
-          await walletChallenges.recordFailure(d.address);
-          await recordAuthIpFailure(request);
-          return reply
-            .code(401)
-            .send(
-              createErrorResponse(ErrorCodes.UNAUTHORIZED, "Invalid signature"),
-            );
-        }
-      } catch (err) {
+      if (
+        challengeInfo.address !== d.address ||
+        (d.nonce && challengeInfo.nonce !== d.nonce) ||
+        (d.challenge && d.challenge !== challengeInfo.challenge)
+      ) {
+        await walletChallenges.recordFailure(d.address);
+        await recordAuthIpFailure(request);
+        return reply
+          .code(409)
+          .send(createErrorResponse(ErrorCodes.INVALID_REQUEST, "Challenge does not match the one issued"));
+      }
+
+      if (!verifyWalletSignature(d.address, challengeInfo.challenge, d.signature)) {
         await walletChallenges.recordFailure(d.address);
         await recordAuthIpFailure(request);
         return reply
@@ -2355,44 +2358,38 @@ fastify.get('/api/admin/auth/ip-score', {
       // Reset lockout failure count on successful authentication (#902)
       await walletChallenges.resetFailures(d.address);
 
-      let merchant;
+      let nonceClaimed: boolean;
       try {
-        merchant = await prisma.merchant.upsert({
-          where: { id: d.address },
-          update: {},
-          create: {
-            id: d.address,
-            name: `Merchant ${d.address.substring(0, 6)}`,
-            // A full UUID: the old 6-character prefix collided across addresses.
-            ownerId: `owner-${crypto.randomUUID()}`,
-            settings: {},
-          },
-        });
-      } catch (err: any) {
-        if (err.code === "P2002") {
-          merchant = await prisma.merchant.findUnique({
-            where: { id: d.address },
-          });
-        } else {
-          throw err;
-        }
-      }
-
-      if (!merchant) {
+        nonceClaimed = await markNonceUsed(challengeInfo.nonce);
+      } catch (err) {
+        request.log.error({ err }, "Failed to record wallet nonce");
         return reply
-          .code(500)
-          .send(
-            createErrorResponse(
-              ErrorCodes.INTERNAL_ERROR,
-              "Failed to upsert merchant",
-            ),
-          );
+          .code(503)
+          .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Authentication service unavailable"));
+      }
+      if (!nonceClaimed) {
+        await recordAuthIpFailure(request);
+        markAuthRejected(request);
+        return reply
+          .code(409)
+          .send(createErrorResponse(ErrorCodes.INVALID_REQUEST, "Wallet nonce already used"));
       }
 
-      // signMerchantJwt adds a `jti`, so these tokens can be revoked.
-      const token = await signMerchantJwt(merchant.id, merchant.ownerId);
+      const merchant = await prisma.merchant.findFirst({
+        where: { OR: [{ id: d.address }, { ownerId: d.address }] },
+      });
+      if (merchant && (merchant.deletedAt || merchant.status === "suspended")) {
+        await recordAuthIpFailure(request);
+        markAuthRejected(request);
+        return reply
+          .code(403)
+          .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Merchant account is unavailable"));
+      }
+
       await recordAuthIpSuccess(request);
-      return reply.send({ token });
+      const response: Record<string, unknown> = { success: true, address: d.address };
+      if (merchant) response.token = await signMerchantJwt(merchant.id, merchant.ownerId);
+      return reply.send(response);
     },
   );
 
@@ -2403,12 +2400,18 @@ fastify.get('/api/admin/auth/ip-score', {
   fastify.post<{ Body: GoogleAuthRouteBody }>(
     "/api/auth/google",
     async (request, reply) => {
+      if (!env.GOOGLE_CLIENT_ID) {
+        return reply
+          .code(503)
+          .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Google OAuth is not configured"));
+      }
+
       const d = GoogleAuthBody.parse(request.body);
 
       try {
         const ticket = await googleOAuthClient.verifyIdToken({
           idToken: d.token,
-          audience: process.env.GOOGLE_CLIENT_ID,
+          audience: env.GOOGLE_CLIENT_ID,
         });
         const payload = ticket.getPayload();
         if (!payload) {
@@ -2532,9 +2535,12 @@ fastify.get('/api/admin/auth/ip-score', {
 
         await resetGoogleAuthLockout(email);
 
-        let merchant = await prisma.merchant.findFirst({
-          where: { ownerId: email, deletedAt: null },
-        });
+        let merchant = await prisma.merchant.findFirst({ where: { ownerId: email } });
+        if (merchant && (merchant.deletedAt || merchant.status === "suspended")) {
+          return reply
+            .code(403)
+            .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Merchant account is unavailable"));
+        }
         if (!merchant) {
           const merchantId = `google_${crypto.randomBytes(8).toString("hex")}`;
           merchant = await prisma.merchant.create({
@@ -2547,7 +2553,7 @@ fastify.get('/api/admin/auth/ip-score', {
           });
         }
 
-        const deviceInfo = `${request.ip || "unknown"} ${request.headers["user-agent"] ?? "unknown"}`;
+        const deviceInfo = `${getClientIp(request) || "unknown"} ${request.headers["user-agent"] ?? "unknown"}`;
         const jti = await createAuthSession(merchant.id, deviceInfo);
         const jwtToken = fastify.jwt.sign(
           { merchantId: merchant.id, ownerId: merchant.ownerId },

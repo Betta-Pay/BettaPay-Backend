@@ -1,6 +1,8 @@
 import test from 'tape';
 import sinon from 'sinon';
 import Redis from 'ioredis';
+import { Keypair } from '@stellar/stellar-sdk';
+import { OAuth2Client } from 'google-auth-library';
 import { buildApp } from './index.js';
 import { createMockPrisma } from './test-utils.js';
 import {
@@ -15,7 +17,8 @@ import {
 // and that survived every failed verification attempt. They now live in Redis
 // under a TTL and are consumed by the first verification attempt.
 
-const ADDRESS = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
+const WALLET = Keypair.random();
+const ADDRESS = WALLET.publicKey();
 
 /**
  * An in-memory Redis with a clock we control, so TTL expiry can be observed
@@ -41,8 +44,17 @@ function fakeRedis(startAt = 1_700_000_000_000) {
     advance: (ms: number) => void;
     ttlOf: (key: string) => number | null;
   } = {
-    async set(key, value, mode, ttlMs) {
-      if (mode !== 'PX') throw new Error(`unexpected mode ${mode}`);
+    async set(key, value, mode, ttl, condition) {
+          async set(
+            key: string,
+            value: string,
+            mode: 'PX' | 'EX',
+            ttl: number,
+            condition?: string,
+          ) {
+      if (mode !== 'PX' && mode !== 'EX') throw new Error(`unexpected mode ${mode}`);
+      if (condition === 'NX' && live(key)) return null;
+      const ttlMs = mode === 'EX' ? ttl * 1000 : ttl;
       entries.set(key, { value, expiresAt: clock + ttlMs });
       return 'OK';
     },
@@ -263,7 +275,7 @@ test('Redis failures surface to the caller', async (t) => {
 function stubRedis(redis: ReturnType<typeof fakeRedis>) {
   const stubs = [
     sinon.stub(Redis.prototype, 'set').callsFake((...args: any[]) =>
-      redis.set(args[0], args[1], args[2], args[3]) as any,
+      redis.set(args[0], args[1], args[2], args[3], args[4]) as any,
     ),
     sinon.stub(Redis.prototype, 'eval').callsFake((...args: any[]) =>
       (redis.eval as any)(args[0], args[1], ...args.slice(2)) as any,
@@ -294,9 +306,10 @@ function stubRedis(redis: ReturnType<typeof fakeRedis>) {
 async function withApp(
   redis: ReturnType<typeof fakeRedis>,
   fn: (app: ReturnType<typeof buildApp>) => Promise<void>,
+  prisma: ReturnType<typeof createMockPrisma> = createMockPrisma(),
 ) {
   const restore = stubRedis(redis);
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = buildApp({ prisma: prisma as any, logger: false });
   try {
     await app.ready();
     await fn(app);
@@ -408,6 +421,96 @@ test('POST /api/auth/verify without an outstanding challenge is refused', async 
     const res = await verifyRequest(app);
     t.equal(res.statusCode, 400, 'nothing to verify against');
   });
+  t.end();
+});
+
+test('POST /api/auth/verify records a valid nonce and never auto-creates a merchant', async (t) => {
+  const redis = fakeRedis();
+  const prisma = createMockPrisma();
+  await withApp(redis, async (app) => {
+    await challengeRequest(app);
+    const stored = JSON.parse(redis.raw.get(walletChallengeKey(ADDRESS))!.value);
+    const signature = WALLET.sign(Buffer.from(stored.challenge, 'utf8')).toString('hex');
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/auth/verify',
+      headers: { 'x-csrf-check': '1' },
+      payload: { address: ADDRESS, signature },
+    });
+
+    t.equal(res.statusCode, 200, 'a valid signature is verified');
+    t.equal(JSON.parse(res.body).token, undefined, 'unknown wallet receives no merchant token');
+    t.equal(prisma.store.merchants.length, 0, 'verification does not create a merchant');
+    t.ok(redis.raw.has(`used_nonce:${stored.nonce}`), 'the nonce is atomically marked as used');
+
+    await challengeRequest(app);
+    const replay = JSON.parse(redis.raw.get(walletChallengeKey(ADDRESS))!.value);
+    replay.nonce = stored.nonce;
+    replay.challenge = `${stored.nonce}:replay`;
+    redis.raw.set(walletChallengeKey(ADDRESS), {
+      value: JSON.stringify(replay),
+      expiresAt: redis.now() + WALLET_CHALLENGE_TTL_MS,
+    });
+    const replaySignature = WALLET.sign(Buffer.from(replay.challenge, 'utf8')).toString('hex');
+    const replayResponse = await app.inject({
+      method: 'POST',
+      url: '/api/auth/verify',
+      headers: { 'x-csrf-check': '1' },
+      payload: { address: ADDRESS, nonce: replay.nonce, signature: replaySignature },
+    });
+    t.equal(replayResponse.statusCode, 409, 'a previously used nonce cannot authenticate again');
+  }, prisma);
+  t.end();
+});
+
+test('POST /api/auth/verify blocks suspended and deleted merchants', async (t) => {
+  for (const merchant of [
+    { id: ADDRESS, ownerId: 'owner-suspended', status: 'suspended', deletedAt: null },
+    { id: ADDRESS, ownerId: 'owner-deleted', status: 'active', deletedAt: new Date() },
+  ]) {
+    const redis = fakeRedis();
+    const prisma = createMockPrisma({ merchants: [merchant] });
+    await withApp(redis, async (app) => {
+      await challengeRequest(app);
+      const stored = JSON.parse(redis.raw.get(walletChallengeKey(ADDRESS))!.value);
+      const signature = WALLET.sign(Buffer.from(stored.challenge, 'utf8')).toString('hex');
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/auth/verify',
+        headers: { 'x-csrf-check': '1' },
+        payload: { address: ADDRESS, signature },
+      });
+      t.equal(res.statusCode, 403, `${merchant.status} or deleted account is rejected`);
+    }, prisma);
+  }
+  t.end();
+});
+
+test('POST /api/auth/google blocks suspended and deleted merchants', async (t) => {
+  const verifyStub = sinon.stub(OAuth2Client.prototype, 'verifyIdToken').resolves({
+    getPayload: () => ({ email: 'merchant@example.com', email_verified: true }),
+  } as any);
+
+  try {
+    for (const merchant of [
+      { id: 'google_suspended', ownerId: 'merchant@example.com', status: 'suspended', deletedAt: null },
+      { id: 'google_deleted', ownerId: 'merchant@example.com', status: 'active', deletedAt: new Date() },
+    ]) {
+      const redis = fakeRedis();
+      const prisma = createMockPrisma({ merchants: [merchant] });
+      await withApp(redis, async (app) => {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/auth/google',
+          headers: { 'x-csrf-check': '1' },
+          payload: { token: 'valid-google-token' },
+        });
+        t.equal(res.statusCode, 403, `${merchant.status} or deleted Google merchant is rejected`);
+      }, prisma);
+    }
+  } finally {
+    verifyStub.restore();
+  }
   t.end();
 });
 

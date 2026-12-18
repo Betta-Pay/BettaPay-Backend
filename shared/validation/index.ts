@@ -223,9 +223,8 @@ export const EnvSchema = z
       .string()
       .min(32, "ADMIN_API_KEY must be at least 32 characters")
       .optional(),
-    // Required only for api-gateway (Google OAuth login) — see the
-    // per-service check in validateEnv (#1254). Other services never read
-    // this, so it must not be forced on them.
+    // Optional: when unset, the gateway disables Google OAuth and returns 503
+    // from the Google login route. Other services never read this value.
     GOOGLE_CLIENT_ID: z.string().min(1).optional(),
 
     // Google OAuth — optional comma-separated list of allowed email domains.
@@ -794,16 +793,12 @@ function formatEnvIssue(
   return `  ${path}: ${issue.message}${detail}`;
 }
 
-// Which service is validating its environment (#1254). Fields that only one
-// service actually reads (GOOGLE_CLIENT_ID today) are optional in the base
-// EnvSchema and enforced here instead, per service, so fx-engine,
-// settlement-engine, and indexer are never forced to configure secrets they
-// never use. Defaults to "api-gateway" — the strictest option — so any
-// existing caller that doesn't pass `service` keeps its current behavior.
+// Which service is validating its environment. Defaults to api-gateway so
+// existing callers retain the gateway's normal validation behavior.
 export type ServiceName = "api-gateway" | "fx-engine" | "settlement-engine" | "indexer";
 
 const SERVICE_SPECIFIC_REQUIRED_KEYS: Record<ServiceName, readonly (keyof Env)[]> = {
-  "api-gateway": ["GOOGLE_CLIENT_ID"],
+  "api-gateway": [],
   "fx-engine": [],
   "settlement-engine": [],
   indexer: [],

@@ -64,7 +64,7 @@ test('#876: merchant and IP keys never collide because they carry different pref
   t.end();
 });
 
-test('#876: a proxied request resolves its client IP through resolveClientIp before keying', (t) => {
+test('#876: rate-limit IP uses Fastify request.ip rather than re-reading forwarded headers', (t) => {
   const verify = () => null;
   const request = {
     headers: {
@@ -74,8 +74,8 @@ test('#876: a proxied request resolves its client IP through resolveClientIp bef
   };
 
   const identity = rateLimitIdentityOf(request as any, verify);
-  t.equal(identity.ip, '9.9.9.9', 'leftmost X-Forwarded-For entry wins, normalized');
-  t.equal(buildIpRateLimitKey(identity), 'ip:9.9.9.9', 'nested key derived from the forwarded address');
+  t.equal(identity.ip, '127.0.0.1', 'spoofed X-Forwarded-For is ignored');
+  t.equal(buildIpRateLimitKey(identity), 'ip:127.0.0.1', 'nested key uses Fastify resolved IP');
   t.equal(
     resolveClientIp(undefined, '::ffff:192.168.1.1'),
     '192.168.1.1',
