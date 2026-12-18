@@ -22,8 +22,15 @@ export const PositiveAmountString = AmountString.refine(
   { message: "Amount must be greater than zero" },
 );
 
-/** Settlement amounts must not exceed 10^15 (1,000,000,000,000,000). */
-export const SettlementAmountString = AmountString.refine(
+/**
+ * Settlement amounts must not exceed 10^15 (1,000,000,000,000,000), must not
+ * carry unnecessary leading zeros (`007.50`), and are limited to Stellar's
+ * 7-decimal precision (#1082).
+ */
+export const SettlementAmountString = AmountString.regex(
+  /^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/,
+  "Settlement amount must not have leading zeros and allows at most 7 decimal places",
+).refine(
   (val) => {
     const max = "1000000000000000";
     const [intPart, decPart] = val.split(".");
@@ -67,8 +74,9 @@ export const userSchema = z.object({
   metadata: z.record(z.any()).optional(),
 });
 
+// Matches the `/api/auth/google` handler, which reads `body.token` (#1082).
 export const GoogleAuthBody = z.object({
-  idToken: z.string().min(1),
+  token: z.string().min(1, "token is required"),
 });
 export type GoogleAuthBody = z.infer<typeof GoogleAuthBody>;
 
@@ -167,7 +175,7 @@ export const settlementSchema = z.object({
   batchId: z.string().optional(),
   initiatedAt: isoDateString,
   completedAt: isoDateString.optional(),
-  status: z.enum(["pending", "processing", "completed", "failed"]),
+  status: z.enum(["pending", "processing", "completed", "failed", "superseded"]),
   feeSnapshot: feeSnapshotSchema.optional(),
 });
 
@@ -354,6 +362,26 @@ export const IdempotencyKeySchema = z
   .uuid({ message: "idempotencyKey must be a valid UUID" });
 export type IdempotencyKey = z.infer<typeof IdempotencyKeySchema>;
 
+// #1258: `merchant.id` (set from `CreateMerchantBody.id`, the primary key
+// every other schema's `merchantId` field looks up) is a caller-chosen
+// identifier, not a Stellar address — that's what `ownerId` is for. Before
+// this, `CreateMerchantBody.id` accepted any non-empty string while
+// `CreatePaymentBody.merchantId` required `StellarAddressSchema` and
+// `CreateSettlementBody.merchantId` required this same alphanumeric/
+// underscore shape, so a merchant created with (for example) a hyphenated
+// slug could never be referenced in a payment request, and one created
+// with an arbitrary string could never be referenced in either. One shared
+// schema, applied everywhere a merchant id is accepted, makes every
+// registered merchant id usable consistently.
+export const MerchantIdSchema = z
+  .string()
+  .min(1, "merchantId is required")
+  .max(64, "merchantId must not exceed 64 characters")
+  .regex(
+    /^[A-Za-z0-9_-]+$/,
+    "merchantId must be alphanumeric (underscores and hyphens allowed)",
+  );
+
 /**
  * Builds the MerchantSettings schema with env-aware webhook URL validation.
  *
@@ -407,7 +435,7 @@ export const MerchantSettings = createMerchantSettings();
 export type MerchantSettings = z.infer<typeof MerchantSettings>;
 
 export const CreateMerchantBody = z.object({
-  id: z.string().min(1, "id is required"),
+  id: MerchantIdSchema,
   name: z.string().min(1, "name is required"),
   ownerId: StellarAddressSchema, // validated Stellar public key
   settings: MerchantSettings.optional(),
@@ -419,7 +447,7 @@ export const CreateMerchantBody = z.object({
 
 export const CreatePaymentBody = z
   .object({
-    merchantId: StellarAddressSchema,
+    merchantId: MerchantIdSchema,
     amount: AmountString,
     asset: CurrencyCode,
     convertTo: CurrencyCode.optional(),
@@ -433,7 +461,7 @@ export const CreatePaymentBody = z
 
 export const CreateSettlementBody = z
   .object({
-    merchantId: z.string().regex(/^[A-Za-z0-9_]+$/, "Invalid merchantId"),
+    merchantId: MerchantIdSchema,
     amount: SettlementAmountString.optional(),
     asset: CurrencyCode.optional(),
     items: z
@@ -466,7 +494,7 @@ export const CreateSettlementBody = z
 
 export const BulkSettlementBody = z
   .object({
-    merchantId: z.string().regex(/^[A-Za-z0-9_]+$/, "Invalid merchantId"),
+    merchantId: MerchantIdSchema,
     settlements: z.array(
       z.object({
         amount: SettlementAmountString,
@@ -677,6 +705,8 @@ export const StrictBooleanQuery = z.union([
   z.enum(["true", "false"]).transform((value) => value === "true"),
 ]);
 
+export const SETTLEMENT_MAX_PAGE_OFFSET = 100_000;
+
 export const EventListQuery = PaginationQuery.extend({
   type: z.string().optional(),
   topic: z.string().optional(),
@@ -700,16 +730,20 @@ export const SettlementListQuery = PaginationQuery.extend({
   to: isoDateString.optional(),
   startDate: isoDateString.optional(),
   endDate: isoDateString.optional(),
-  includeDeleted: z.coerce.boolean().default(false),
+  includeDeleted: StrictBooleanQuery.default(false),
 }).refine(
   (data) => {
     const start = data.startDate ?? data.from;
     const end = data.endDate ?? data.to;
     if (end && !start) return false;
-    if (start && end && start > end) return false;
+    if (start && end && Date.parse(start) > Date.parse(end)) return false;
+    if ((data.page - 1) * data.limit > SETTLEMENT_MAX_PAGE_OFFSET) return false;
     return true;
   },
-  { message: "endDate requires startDate; startDate must be before endDate" },
+  {
+    message:
+      "endDate requires startDate; startDate must not be after endDate; page offset exceeds the maximum",
+  },
 );
 export type SettlementListQuery = z.infer<typeof SettlementListQuery>;
 

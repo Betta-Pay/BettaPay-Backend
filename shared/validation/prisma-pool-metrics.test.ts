@@ -73,6 +73,68 @@ test('startPrismaPoolMetricsCollector: starts periodic updates and handles stop(
   collector.stop();
 });
 
+test('startPrismaPoolMetricsCollector: concurrent collectors run independently and stop() only affects its own', async () => {
+  const registryA = createMockRegistry();
+  const registryB = createMockRegistry();
+  let callsA = 0;
+  let callsB = 0;
+  const statsA = () => { callsA++; return { totalCount: 4, idleCount: 1, waitingCount: 0 }; };
+  const statsB = () => { callsB++; return { totalCount: 8, idleCount: 2, waitingCount: 3 }; };
+
+  const collectorA = startPrismaPoolMetricsCollector(statsA, registryA, 20);
+  const collectorB = startPrismaPoolMetricsCollector(statsB, registryB, 20);
+
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.ok(callsA > 1, 'collector A kept running after collector B started');
+    assert.ok(callsB > 1, 'collector B is running');
+    assert.equal(registryA.metricsStore['prisma_pool_used'].getVal(), 3);
+    assert.equal(registryB.metricsStore['prisma_pool_used'].getVal(), 6);
+
+    collectorA.stop();
+    const stoppedA = callsA;
+    const beforeB = callsB;
+    await new Promise((resolve) => setTimeout(resolve, 70));
+
+    assert.equal(callsA, stoppedA, 'collector A no longer polls after stop()');
+    assert.ok(callsB > beforeB, 'stopping A did not stop B');
+  } finally {
+    collectorA.stop();
+    collectorB.stop();
+  }
+});
+
+test('startPrismaPoolMetricsCollector: stop() clears its interval handle and is idempotent', () => {
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  const live = new Set<unknown>();
+  globalThis.setInterval = ((fn: () => void, ms: number) => {
+    const handle = originalSetInterval(fn, ms);
+    live.add(handle);
+    return handle;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((handle: NodeJS.Timeout) => {
+    live.delete(handle);
+    originalClearInterval(handle);
+  }) as typeof clearInterval;
+
+  try {
+    const stats = { totalCount: 1, idleCount: 1, waitingCount: 0 };
+    const collectors = [1, 2, 3].map(() => startPrismaPoolMetricsCollector(stats, createMockRegistry(), 1000));
+    assert.equal(live.size, 3, 'each collector owns a distinct interval');
+
+    collectors[1].stop();
+    assert.equal(live.size, 2, 'stopping one collector clears only its own interval');
+
+    collectors.forEach((c) => c.stop());
+    collectors[0].stop();
+    assert.equal(live.size, 0, 'no interval handles leak');
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+});
+
 test('updatePrismaPoolMetrics: handles failing pool getter gracefully without throwing', () => {
   const registry = createMockRegistry();
   let warnCalled = false;
@@ -189,6 +251,55 @@ test('updatePrismaPoolMetrics: no alert warning when pool is in healthy range', 
 
 test('POOL_ALERT_THRESHOLD_RATIO: exported constant is 0.8 (80%)', () => {
   assert.equal(POOL_ALERT_THRESHOLD_RATIO, 0.8);
+});
+
+// ── #1256: utilisation measured against the configured pool max ─────────────
+
+test('updatePrismaPoolMetrics: a low-traffic single-connection pool does not false-alarm at 100%', () => {
+  const registry = createMockRegistry();
+  const warnings: Array<{ obj: any; msg?: string }> = [];
+  const logger = { warn: (obj: object, msg?: string) => warnings.push({ obj, msg }) };
+
+  // pg.Pool has only ever opened 1 connection so far (quiet traffic), and
+  // it happens to be busy right now -- but the pool is configured for up
+  // to 10. Comparing against totalCount (1/1 = 100%) would have alerted;
+  // comparing against the configured max (1/10 = 10%) must not.
+  const quietPool = { totalCount: 1, idleCount: 0, waitingCount: 0, activeCount: 1, options: { max: 10 } };
+  updatePrismaPoolMetrics(quietPool, registry, logger);
+
+  assert.equal(registry.metricsStore['prisma_pool_used'].getVal(), 1, 'gauge still reports the real active count');
+  assert.equal(warnings.length, 0, 'no false-positive alert for a quiet, low-connection-count pool');
+});
+
+test('updatePrismaPoolMetrics: alerts once active connections approach the configured max, not totalCount', () => {
+  const registry = createMockRegistry();
+  const warnings: Array<{ obj: any; msg?: string }> = [];
+  const logger = { warn: (obj: object, msg?: string) => warnings.push({ obj, msg }) };
+
+  // 8 active out of a pool that has opened 9 connections so far, configured
+  // for up to 10. Against totalCount this would be 89% (already over); the
+  // correct 8/10 = 80% is exactly at the default threshold.
+  const nearlyFull = { totalCount: 9, idleCount: 1, waitingCount: 0, activeCount: 8, options: { max: 10 } };
+  updatePrismaPoolMetrics(nearlyFull, registry, logger);
+
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].obj.totalCount, 10, 'the alert payload reports the configured max, not totalCount');
+  assert.equal(warnings[0].obj.utilisationPct, 80);
+});
+
+test('updatePrismaPoolMetrics: falls back to totalCount when options.max is not provided', () => {
+  const registry = createMockRegistry();
+  const warnings: Array<{ obj: any; msg?: string }> = [];
+  const logger = { warn: (obj: object, msg?: string) => warnings.push({ obj, msg }) };
+
+  // No `options` field at all -- matches every pre-existing test/caller in
+  // this file, and must preserve the old (totalCount-denominator) behavior.
+  const noOptions = { totalCount: 10, idleCount: 1, waitingCount: 0, activeCount: 9 };
+  updatePrismaPoolMetrics(noOptions, registry, logger);
+
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].obj.totalCount, 10);
+  assert.equal(warnings[0].obj.utilisationPct, 90);
 });
 
 // ── Issue #898: Prisma pool saturation tests ──────────────────────────────────

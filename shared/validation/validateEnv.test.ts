@@ -2,9 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateEnv, validateEnvOrExit } from './index.js';
 
-// Valid Stellar C-strkeys (C + 55 chars from A-Z,2-7 = 56 total)
+// Valid Stellar C-strkey (C + 55 chars from A-Z,2-7 = 56 total)
 const VALID_CONTRACT_ID = 'C' + 'A'.repeat(55);
-const VALID_CONTRACT_ID_2 = 'C' + 'B'.repeat(55);
+
+// #1252: GOVERNANCE_CONTRACT_ID/ADMIN_ADDRESS/ADMIN_SECRET are validated in
+// production via the real checksummed StrKey check (matching the existing
+// validateStellarAddress convention for G-addresses), not just format —
+// so these fixtures must be genuinely valid strkeys, not repeated
+// characters. Generated once (fixed payload bytes), not derived at runtime.
+const VALID_GOVERNANCE_CONTRACT_ID =
+  'CAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDB3V';
+const VALID_ADMIN_ADDRESS =
+  'GAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTHCM6';
+const VALID_ADMIN_SECRET =
+  'SBCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEJ5R7';
 
 function validEnv(overrides: Record<string, string> = {}): Record<string, string> {
   return {
@@ -14,9 +25,9 @@ function validEnv(overrides: Record<string, string> = {}): Record<string, string
     INTER_SERVICE_SECRET: 'a'.repeat(16),
     DATABASE_URL: 'postgres://user:pass@localhost:5432/db',
     SETTLEMENT_CONTRACT_ID: VALID_CONTRACT_ID,
-    GOVERNANCE_CONTRACT_ID: VALID_CONTRACT_ID_2,
-    ADMIN_ADDRESS: 'GADMIN',
-    ADMIN_SECRET: 'SADMIN',
+    GOVERNANCE_CONTRACT_ID: VALID_GOVERNANCE_CONTRACT_ID,
+    ADMIN_ADDRESS: VALID_ADMIN_ADDRESS,
+    ADMIN_SECRET: VALID_ADMIN_SECRET,
     FIELD_ENCRYPTION_KEY: 'b'.repeat(32),
     ...overrides,
   };
@@ -181,6 +192,144 @@ test('validateEnv in production succeeds with a strong, complex secret', () => {
   assert.equal(env.JWT_SECRET, strongSecret);
 });
 
+test('validateEnv in production throws for the .env.example FIELD_ENCRYPTION_KEY placeholder', () => {
+  assert.throws(
+    () => validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', FIELD_ENCRYPTION_KEY: 'change-me-to-a-long-random-encryption-key-before-prod' })),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /FIELD_ENCRYPTION_KEY: FIELD_ENCRYPTION_KEY cannot be a default development value in production/);
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production throws for the .env.example INTER_SERVICE_SECRET placeholder', () => {
+  assert.throws(
+    () => validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', INTER_SERVICE_SECRET: 'dev-inter-service-secret-min-16-chars' })),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /INTER_SERVICE_SECRET: INTER_SERVICE_SECRET cannot be a default development value in production/);
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production throws for an ADMIN_API_KEY containing a development placeholder', () => {
+  assert.throws(
+    () => validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', ADMIN_API_KEY: 'a'.repeat(20) + '-please-change' })),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /ADMIN_API_KEY: ADMIN_API_KEY cannot contain development placeholders/);
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production allows a missing (optional) ADMIN_API_KEY', () => {
+  const env = validateEnv(validEnv({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://localhost:3000', JWT_SECRET: 'P@ssw0rd123_Very_Strong_And_Complex_Key!' }));
+  assert.equal(env.ADMIN_API_KEY, undefined);
+});
+
+test('validateEnv in production succeeds with strong, non-placeholder values for all three secrets', () => {
+  const env = validateEnv(validEnv({
+    NODE_ENV: 'production',
+    ALLOWED_ORIGINS: 'https://localhost:3000',
+    JWT_SECRET: 'P@ssw0rd123_Very_Strong_And_Complex_Key!',
+    FIELD_ENCRYPTION_KEY: 'Qx7!mK2p_random_encryption_material_09',
+    INTER_SERVICE_SECRET: 'Zr4#service_to_service_shared_secret',
+    ADMIN_API_KEY: 'Admin_Key_With_Real_Entropy_8812!',
+  }));
+  assert.equal(env.FIELD_ENCRYPTION_KEY, 'Qx7!mK2p_random_encryption_material_09');
+  assert.equal(env.INTER_SERVICE_SECRET, 'Zr4#service_to_service_shared_secret');
+  assert.equal(env.ADMIN_API_KEY, 'Admin_Key_With_Real_Entropy_8812!');
+});
+
+test('validateEnv allows dev placeholders for FIELD_ENCRYPTION_KEY/INTER_SERVICE_SECRET outside production', () => {
+  const env = validateEnv(validEnv({
+    NODE_ENV: 'development',
+    FIELD_ENCRYPTION_KEY: 'change-me-to-a-long-random-encryption-key-before-prod',
+    INTER_SERVICE_SECRET: 'dev-inter-service-secret-min-16-chars',
+  }));
+  assert.equal(env.FIELD_ENCRYPTION_KEY, 'change-me-to-a-long-random-encryption-key-before-prod');
+  assert.equal(env.INTER_SERVICE_SECRET, 'dev-inter-service-secret-min-16-chars');
+});
+
+// #1252 — a bare min(1) check let placeholders like "GA_TEST" pass. These
+// confirm the real (checksummed) strkey format is enforced in production.
+test('validateEnv in production throws for a placeholder GOVERNANCE_CONTRACT_ID', () => {
+  assert.throws(
+    () =>
+      validateEnv(
+        validEnv({
+          NODE_ENV: 'production',
+          ALLOWED_ORIGINS: 'https://localhost:3000',
+          GOVERNANCE_CONTRACT_ID: 'GA_TEST',
+        }),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(
+        error.message,
+        /GOVERNANCE_CONTRACT_ID must be a valid Soroban contract strkey/,
+      );
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production throws for a placeholder ADMIN_ADDRESS', () => {
+  assert.throws(
+    () =>
+      validateEnv(
+        validEnv({
+          NODE_ENV: 'production',
+          ALLOWED_ORIGINS: 'https://localhost:3000',
+          ADMIN_ADDRESS: 'GA_TEST',
+        }),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(
+        error.message,
+        /ADMIN_ADDRESS must be a valid Stellar Ed25519 public key/,
+      );
+      return true;
+    },
+  );
+});
+
+test('validateEnv in production throws for a placeholder ADMIN_SECRET', () => {
+  assert.throws(
+    () =>
+      validateEnv(
+        validEnv({
+          NODE_ENV: 'production',
+          ALLOWED_ORIGINS: 'https://localhost:3000',
+          ADMIN_SECRET: 'SA_TEST',
+        }),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(
+        error.message,
+        /ADMIN_SECRET must be a valid Stellar Ed25519 secret seed/,
+      );
+      return true;
+    },
+  );
+});
+
+test('validateEnv does not enforce strkey format for GOVERNANCE_CONTRACT_ID/ADMIN_ADDRESS/ADMIN_SECRET outside production', () => {
+  const env = validateEnv(
+    validEnv({
+      GOVERNANCE_CONTRACT_ID: 'GA_TEST',
+      ADMIN_ADDRESS: 'GA_TEST',
+      ADMIN_SECRET: 'SA_TEST',
+    }),
+  );
+  assert.equal(env.GOVERNANCE_CONTRACT_ID, 'GA_TEST');
+});
+
 test('validateEnv accepts default settlement batching env values', () => {
   const env = validateEnv(validEnv());
   assert.equal(env.BATCH_INTERVAL_SECONDS, 300);
@@ -253,4 +402,62 @@ test('validateEnv rejects non-positive or invalid BULLMQ_WAITING_DEGRADED_THRESH
       },
     );
   }
+});
+
+// #1254 — GOOGLE_CLIENT_ID (and any future service-specific key) is only
+// required for the service that actually reads it.
+test('validateEnv does not require GOOGLE_CLIENT_ID for fx-engine, settlement-engine, or indexer', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  for (const service of ['fx-engine', 'settlement-engine', 'indexer'] as const) {
+    assert.doesNotThrow(() => validateEnv(withoutGoogleClientId, service));
+  }
+});
+
+test('validateEnv still requires GOOGLE_CLIENT_ID for api-gateway', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  assert.throws(
+    () => validateEnv(withoutGoogleClientId, 'api-gateway'),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /GOOGLE_CLIENT_ID: is required for api-gateway/);
+      return true;
+    },
+  );
+});
+
+test('validateEnv defaults to the api-gateway (strictest) requirements when service is omitted', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  assert.throws(() => validateEnv(withoutGoogleClientId));
+});
+
+test('validateEnvOrExit passes the service through to validateEnv, so fx-engine starts cleanly without GOOGLE_CLIENT_ID', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  const errors: string[] = [];
+
+  const result = validateEnvOrExit(
+    withoutGoogleClientId,
+    { error: (_obj, msg) => errors.push(msg) },
+    'fx-engine',
+  );
+
+  assert.deepEqual(errors, []);
+  assert.equal(result.DATABASE_URL, withoutGoogleClientId.DATABASE_URL);
+});
+
+test('validateEnvOrExit logs and exits for api-gateway when GOOGLE_CLIENT_ID is missing', () => {
+  const { GOOGLE_CLIENT_ID, ...withoutGoogleClientId } = validEnv();
+  const errors: string[] = [];
+  const originalExit = process.exit;
+  (process as unknown as { exit: (code?: number) => never }).exit = ((code?: number) => {
+    throw new Error(`process.exit(${code})`);
+  }) as never;
+  try {
+    assert.throws(() =>
+      validateEnvOrExit(withoutGoogleClientId, { error: (_obj, msg) => errors.push(msg) }, 'api-gateway'),
+    );
+  } finally {
+    process.exit = originalExit;
+  }
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /GOOGLE_CLIENT_ID: is required for api-gateway/);
 });

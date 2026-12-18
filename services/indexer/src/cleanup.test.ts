@@ -32,9 +32,14 @@ const {
   env,
   buildCleanupWhere,
   cleanupOldEvents,
+  deleteOrphanedWebhookDeliveriesFor,
+  WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE,
   runCleanupJob,
   startCleanupScheduler,
   stopCleanupScheduler,
+  flushIndexedEvents,
+  FLUSH_BATCH_SIZE,
+  cacheState,
   fastify,
   prisma,
 } = await import('./index.js');
@@ -50,6 +55,13 @@ test('buildCleanupWhere — returns null when retention is disabled (0)', (t) =>
 test('buildCleanupWhere — returns null for negative retention days', (t) => {
   const result = buildCleanupWhere(-1, new Date());
   t.equal(result, null, 'should return null for negative retentionDays');
+  t.end();
+});
+
+test('buildCleanupWhere — returns null for NaN and non-finite retention days (#1065)', (t) => {
+  t.equal(buildCleanupWhere(Number.NaN, new Date()), null, 'should return null for NaN');
+  t.equal(buildCleanupWhere(Number.POSITIVE_INFINITY, new Date()), null, 'should return null for Infinity');
+  t.equal(buildCleanupWhere(Number.NEGATIVE_INFINITY, new Date()), null, 'should return null for -Infinity');
   t.end();
 });
 
@@ -221,11 +233,13 @@ test('cleanupOldEvents — dry-run with mocked data returns correct count and si
 
   const origCount = prisma.indexedEvent.count.bind(prisma.indexedEvent);
   const origFindFirst = prisma.indexedEvent.findFirst.bind(prisma.indexedEvent);
-  const origQueryRaw = prisma.$queryRawUnsafe.bind(prisma);
+  const origQueryRaw = prisma.$queryRaw.bind(prisma);
 
   prisma.indexedEvent.count = (async () => 5) as any;
   prisma.indexedEvent.findFirst = (async () => ({ indexedAt: new Date('2025-01-01T00:00:00Z') })) as any;
-  prisma.$queryRawUnsafe = (async () => [{ total_bytes: 1000n }]) as any;
+  // #1247: the dry-run size query is now `$queryRaw` (tagged template), not
+  // `$queryRawUnsafe` -- mock the method the real code actually calls now.
+  prisma.$queryRaw = (async () => [{ total_bytes: 1000n }]) as any;
 
   try {
     const result = await cleanupOldEvents(true) as any;
@@ -236,7 +250,7 @@ test('cleanupOldEvents — dry-run with mocked data returns correct count and si
   } finally {
     prisma.indexedEvent.count = origCount;
     prisma.indexedEvent.findFirst = origFindFirst;
-    prisma.$queryRawUnsafe = origQueryRaw;
+    prisma.$queryRaw = origQueryRaw;
   }
   t.end();
 });
@@ -246,11 +260,11 @@ test('cleanupOldEvents — no old events dry-run returns wouldDelete=0 with mock
 
   const origCount = prisma.indexedEvent.count.bind(prisma.indexedEvent);
   const origFindFirst = prisma.indexedEvent.findFirst.bind(prisma.indexedEvent);
-  const origQueryRaw = prisma.$queryRawUnsafe.bind(prisma);
+  const origQueryRaw = prisma.$queryRaw.bind(prisma);
 
   prisma.indexedEvent.count = (async () => 0) as any;
   prisma.indexedEvent.findFirst = (async () => null) as any;
-  prisma.$queryRawUnsafe = (async () => [{ total_bytes: 0n }]) as any;
+  prisma.$queryRaw = (async () => [{ total_bytes: 0n }]) as any;
 
   try {
     const result = await cleanupOldEvents(true) as any;
@@ -259,7 +273,7 @@ test('cleanupOldEvents — no old events dry-run returns wouldDelete=0 with mock
   } finally {
     prisma.indexedEvent.count = origCount;
     prisma.indexedEvent.findFirst = origFindFirst;
-    prisma.$queryRawUnsafe = origQueryRaw;
+    prisma.$queryRaw = origQueryRaw;
   }
   t.end();
 });
@@ -270,11 +284,19 @@ test('cleanupOldEvents — skips entries with active webhook jobs', async (t) =>
   const { webhookQueue } = await import('./index.js');
   const origGetJobs = webhookQueue.getJobs.bind(webhookQueue);
   const origDeleteMany = prisma.indexedEvent.deleteMany.bind(prisma.indexedEvent);
+  const origFindMany = prisma.indexedEvent.findMany.bind(prisma.indexedEvent);
+  const origDeliveryDeleteMany = prisma.indexedEventWebhookDelivery.deleteMany.bind(
+    prisma.indexedEventWebhookDelivery,
+  );
 
   webhookQueue.getJobs = (async () => [
     { data: { event: { id: 'evt_123' } } },
     { data: { event: { id: 'evt_456' } } },
   ]) as any;
+
+  // #1246 — deleteOrphanedWebhookDeliveriesFor's own findMany/deleteMany calls.
+  prisma.indexedEvent.findMany = (async () => []) as any;
+  prisma.indexedEventWebhookDelivery.deleteMany = (async () => ({ count: 0 })) as any;
 
   let capturedWhere: any = null;
   prisma.indexedEvent.deleteMany = (async (args: any) => {
@@ -282,14 +304,304 @@ test('cleanupOldEvents — skips entries with active webhook jobs', async (t) =>
     return { count: 2 };
   }) as any;
 
+  // #1247: the real delete path now acquires a Redis leader lock; inject a
+  // fake client that always grants it rather than touching real Redis.
+  const fakeLockRedis = {
+    set: async () => 'OK' as const,
+    eval: async () => 1,
+  };
+
   try {
-    const deletedCount = await cleanupOldEvents(false);
+    const deletedCount = await cleanupOldEvents(false, fakeLockRedis);
     t.equal(deletedCount, 2, 'returns count from deleteMany');
     t.ok(capturedWhere, 'captured where clause');
     t.deepEqual(capturedWhere.id, { notIn: ['evt_123', 'evt_456'] }, 'excludes active event IDs');
   } finally {
     webhookQueue.getJobs = origGetJobs;
+    prisma.indexedEvent.findMany = origFindMany;
+    prisma.indexedEventWebhookDelivery.deleteMany = origDeliveryDeleteMany;
     prisma.indexedEvent.deleteMany = origDeleteMany;
+  }
+  t.end();
+});
+
+// ── Part 5b: deleteOrphanedWebhookDeliveriesFor (#1246) ───────────────────────
+// IndexedEventWebhookDelivery.indexedEventId has no FK/cascade to
+// IndexedEvent, so cleanupOldEvents must delete matching delivery rows
+// itself, in batches, before the events themselves are deleted.
+
+test('deleteOrphanedWebhookDeliveriesFor — deletes matching delivery rows across more than one page', async (t) => {
+  const origFindMany = prisma.indexedEvent.findMany.bind(prisma.indexedEvent);
+  const origDeliveryDeleteMany = prisma.indexedEventWebhookDelivery.deleteMany.bind(
+    prisma.indexedEventWebhookDelivery,
+  );
+
+  // One full page at the real batch size, plus one short page, so the loop
+  // genuinely pages twice before stopping.
+  const allIds = Array.from(
+    { length: WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE + 3 },
+    (_, i) => `evt_${i}`,
+  );
+  const findManyCalls: any[] = [];
+  prisma.indexedEvent.findMany = (async (args: any) => {
+    findManyCalls.push(args);
+    const { skip = 0, take } = args;
+    return allIds.slice(skip, skip + take).map((id) => ({ id }));
+  }) as any;
+
+  const deleteManyCalls: any[] = [];
+  prisma.indexedEventWebhookDelivery.deleteMany = (async (args: any) => {
+    deleteManyCalls.push(args.where);
+    return { count: args.where.indexedEventId.in.length };
+  }) as any;
+
+  try {
+    const total = await deleteOrphanedWebhookDeliveriesFor({ indexedAt: { lt: new Date() } });
+    t.equal(
+      total,
+      WEBHOOK_DELIVERY_CLEANUP_BATCH_SIZE + 3,
+      'deletes every matching delivery row across all pages',
+    );
+    t.equal(findManyCalls.length, 2, 'stops paging once a page is shorter than the batch size');
+    t.deepEqual(
+      deleteManyCalls.flatMap((w) => w.indexedEventId.in),
+      allIds,
+      'deletes delivery rows for every page, in order',
+    );
+  } finally {
+    prisma.indexedEvent.findMany = origFindMany;
+    prisma.indexedEventWebhookDelivery.deleteMany = origDeliveryDeleteMany;
+  }
+  t.end();
+});
+
+test('deleteOrphanedWebhookDeliveriesFor — is a no-op when nothing matches', async (t) => {
+  const origFindMany = prisma.indexedEvent.findMany.bind(prisma.indexedEvent);
+  const origDeliveryDeleteMany = prisma.indexedEventWebhookDelivery.deleteMany.bind(
+    prisma.indexedEventWebhookDelivery,
+  );
+
+  prisma.indexedEvent.findMany = (async () => []) as any;
+  let deliveryDeleteManyCalled = false;
+  prisma.indexedEventWebhookDelivery.deleteMany = (async () => {
+    deliveryDeleteManyCalled = true;
+    return { count: 0 };
+  }) as any;
+
+  try {
+    const total = await deleteOrphanedWebhookDeliveriesFor({ indexedAt: { lt: new Date() } });
+    t.equal(total, 0);
+    t.equal(deliveryDeleteManyCalled, false, 'never calls deleteMany with an empty id list');
+  } finally {
+    prisma.indexedEvent.findMany = origFindMany;
+    prisma.indexedEventWebhookDelivery.deleteMany = origDeliveryDeleteMany;
+  }
+  t.end();
+});
+
+test('cleanupOldEvents — deletes orphaned webhook deliveries before deleting the events', async (t) => {
+  env.EVENT_RETENTION_DAYS = 30;
+  const { webhookQueue } = await import('./index.js');
+  const origGetJobs = webhookQueue.getJobs.bind(webhookQueue);
+  const origFindMany = prisma.indexedEvent.findMany.bind(prisma.indexedEvent);
+  const origDeliveryDeleteMany = prisma.indexedEventWebhookDelivery.deleteMany.bind(
+    prisma.indexedEventWebhookDelivery,
+  );
+  const origDeleteMany = prisma.indexedEvent.deleteMany.bind(prisma.indexedEvent);
+
+  webhookQueue.getJobs = (async () => []) as any;
+
+  const callOrder: string[] = [];
+  prisma.indexedEvent.findMany = (async ({ skip = 0 }: any) => {
+    callOrder.push('findMany');
+    return skip === 0 ? [{ id: 'evt_1' }] : [];
+  }) as any;
+  prisma.indexedEventWebhookDelivery.deleteMany = (async (args: any) => {
+    callOrder.push('deliveryDeleteMany');
+    t.deepEqual(args.where, { indexedEventId: { in: ['evt_1'] } });
+    return { count: 1 };
+  }) as any;
+  prisma.indexedEvent.deleteMany = (async () => {
+    callOrder.push('eventDeleteMany');
+    return { count: 1 };
+  }) as any;
+
+  try {
+    await cleanupOldEvents(false);
+    t.deepEqual(
+      callOrder,
+      ['findMany', 'deliveryDeleteMany', 'eventDeleteMany'],
+      'deletes delivery rows before the events that would otherwise leave them orphaned',
+    );
+  } finally {
+    webhookQueue.getJobs = origGetJobs;
+    prisma.indexedEvent.findMany = origFindMany;
+    prisma.indexedEventWebhookDelivery.deleteMany = origDeliveryDeleteMany;
+    prisma.indexedEvent.deleteMany = origDeleteMany;
+  }
+  t.end();
+});
+
+// ── #1247: cleanup distributed lock ────────────────────────────────────────
+
+test('cleanupOldEvents — skips the delete when another replica holds the cleanup lock', async (t) => {
+  env.EVENT_RETENTION_DAYS = 30;
+
+  const origDeleteMany = prisma.indexedEvent.deleteMany.bind(prisma.indexedEvent);
+  let deleteManyCalled = false;
+  prisma.indexedEvent.deleteMany = (async () => {
+    deleteManyCalled = true;
+    return { count: 0 };
+  }) as any;
+
+  // Simulates another replica already holding the lock: SET NX never grants it.
+  const lockHeldElsewhere = {
+    set: async () => null,
+    eval: async () => 0,
+  };
+
+  try {
+    const deletedCount = await cleanupOldEvents(false, lockHeldElsewhere);
+    t.equal(deletedCount, 0, 'returns 0 rather than racing another replica');
+    t.equal(deleteManyCalled, false, 'deleteMany is never reached without the lock');
+  } finally {
+    prisma.indexedEvent.deleteMany = origDeleteMany;
+  }
+  t.end();
+});
+
+test('cleanupOldEvents — releases the lock even when deleteMany throws', async (t) => {
+  env.EVENT_RETENTION_DAYS = 30;
+
+  const { webhookQueue } = await import('./index.js');
+  const origGetJobs = webhookQueue.getJobs.bind(webhookQueue);
+  const origDeleteMany = prisma.indexedEvent.deleteMany.bind(prisma.indexedEvent);
+  webhookQueue.getJobs = (async () => []) as any;
+  prisma.indexedEvent.deleteMany = (async () => {
+    throw new Error('connection reset');
+  }) as any;
+
+  let evalCalled = false;
+  const trackingRedis = {
+    set: async () => 'OK' as const,
+    eval: async () => {
+      evalCalled = true;
+      return 1;
+    },
+  };
+
+  try {
+    try {
+      await cleanupOldEvents(false, trackingRedis);
+      t.fail('deleteMany failure must propagate');
+    } catch (err: any) {
+      t.equal(err.message, 'connection reset', 'propagates the real deleteMany failure');
+    }
+    t.equal(evalCalled, true, 'the lock release script still runs in the finally block');
+  } finally {
+    webhookQueue.getJobs = origGetJobs;
+    prisma.indexedEvent.deleteMany = origDeleteMany;
+  }
+  t.end();
+});
+
+test('cleanupOldEvents — a lock-acquisition error degrades to skipping this cycle, not a crash', async (t) => {
+  env.EVENT_RETENTION_DAYS = 30;
+
+  const origDeleteMany = prisma.indexedEvent.deleteMany.bind(prisma.indexedEvent);
+  let deleteManyCalled = false;
+  prisma.indexedEvent.deleteMany = (async () => {
+    deleteManyCalled = true;
+    return { count: 0 };
+  }) as any;
+
+  const failingRedis = {
+    set: async () => { throw new Error('ECONNREFUSED'); },
+    eval: async () => 0,
+  };
+
+  try {
+    const deletedCount = await cleanupOldEvents(false, failingRedis);
+    t.equal(deletedCount, 0, 'a Redis outage degrades to "skip this cycle", not a thrown error');
+    t.equal(deleteManyCalled, false);
+  } finally {
+    prisma.indexedEvent.deleteMany = origDeleteMany;
+  }
+  t.end();
+});
+
+// ── Part 6: flushIndexedEvents batch chunking (#1065) ─────────────────────────
+
+test('flushIndexedEvents — chunks large event and delivery createMany calls safely (#1065)', async (t) => {
+  const origEventCreateMany = prisma.indexedEvent.createMany.bind(prisma.indexedEvent);
+  const origEventFindMany = prisma.indexedEvent.findMany.bind(prisma.indexedEvent);
+  const deliveryStore = (prisma as any).indexedEventWebhookDelivery;
+  const origDeliveryCreateMany = deliveryStore.createMany.bind(deliveryStore);
+  const origCache = cacheState.subscriptions;
+
+  const eventChunkSizes: number[] = [];
+  const deliveryChunkSizes: number[] = [];
+  const persistedIds = new Set<string>();
+
+  prisma.indexedEvent.createMany = (async (args: any) => {
+    eventChunkSizes.push(args.data.length);
+    for (const row of args.data) {
+      persistedIds.add(row.id);
+    }
+    return { count: args.data.length };
+  }) as any;
+
+  prisma.indexedEvent.findMany = (async (args: any) => {
+    const ids: string[] = args.where.id.in;
+    return ids.filter((id) => persistedIds.has(id)).map((id) => ({ id }));
+  }) as any;
+
+  deliveryStore.createMany = (async (args: any) => {
+    deliveryChunkSizes.push(args.data.length);
+    return { count: args.data.length };
+  }) as any;
+
+  // Populate subscription cache with 2 subscriptions so deliveries = 2 * events
+  cacheState.subscriptions = {
+    cachedAt: Date.now(),
+    data: [
+      { id: 'wh_1', url: 'https://example.com/1', signingSecret: null, headers: null } as any,
+      { id: 'wh_2', url: 'https://example.com/2', signingSecret: null, headers: null } as any,
+    ],
+  };
+
+  const totalEvents = FLUSH_BATCH_SIZE + 50;
+  const rows = Array.from({ length: totalEvents }, (_, idx) => ({
+    id: `evt_chunk_${idx}`,
+    stellarId: `stellar_${idx}`,
+    contractId: 'CDLZFC3SYXDT4MMSTXTU4Z4VABMFR6SPLPNCZF656SIHPXT6LPWEEXGO',
+    contractName: 'settlement',
+    topics: ['PaymentCompleted'],
+    type: 'PaymentCompleted',
+    rawValue: 'AAAA',
+    ledger: 1000 + idx,
+    indexedAt: new Date(),
+  }));
+
+  try {
+    const result = await flushIndexedEvents(rows);
+    t.equal(result.inserted, totalEvents, 'reports all inserted events across chunks');
+    t.equal(result.maxInsertedLedger, 1000 + totalEvents - 1, 'tracks max ledger across chunks');
+    t.deepEqual(
+      eventChunkSizes,
+      [FLUSH_BATCH_SIZE, 50],
+      'splits indexedEvent.createMany into safe chunks',
+    );
+    t.deepEqual(
+      deliveryChunkSizes,
+      [FLUSH_BATCH_SIZE, FLUSH_BATCH_SIZE, 100],
+      'splits indexedEventWebhookDelivery.createMany into safe chunks',
+    );
+  } finally {
+    prisma.indexedEvent.createMany = origEventCreateMany;
+    prisma.indexedEvent.findMany = origEventFindMany;
+    deliveryStore.createMany = origDeliveryCreateMany;
+    cacheState.subscriptions = origCache;
   }
   t.end();
 });
