@@ -24,3 +24,35 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  fx-engine:
+    extends:
+      file: docker-compose.yml
+      service: fx-engine
+    container_name: bettapay-fx-engine-test
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/bettapay_test?schema=public
+
+  settlement-engine:
+    extends:
+      file: docker-compose.yml
+      service: settlement-engine
+    container_name: bettapay-settlement-engine-test
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/bettapay_test?schema=public
+
+  indexer:
+    extends:
+      file: docker-compose.yml
+      service: indexer
+    container_name: bettapay-indexer-test
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/bettapay_test?schema=public
+
+  api-gateway:
+    extends:
+      file: docker-compose.yml
+      service: api-gateway
+    container_name: bettapay-api-gateway-test
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/bettapay_test?schema=public
