@@ -3266,10 +3266,15 @@ fastify.get('/api/admin/auth/ip-score', {
       }
 
       // ── 3. Idempotency check: look for a non-expired record with the same key ───
+      // #1263: idempotencyKey is now scoped to [merchantId, idempotencyKey]
+      // (no longer a bare global unique), so the lookup must scope by
+      // merchantId too — otherwise two different merchants reusing the same
+      // client-chosen key string could match each other's payment.
       if (idempotencyKey !== null) {
         const now = new Date();
         const existing = await prisma.payment.findFirst({
           where: {
+            merchantId: d.merchantId,
             idempotencyKey,
             idempotencyKeyExpiresAt: { gt: now },
           },
@@ -3349,7 +3354,11 @@ fastify.get('/api/admin/auth/ip-score', {
           err.code === "P2002"
         ) {
           const raced = await prisma.payment.findFirst({
-            where: { idempotencyKey, idempotencyKeyExpiresAt: { gt: new Date() } },
+            where: {
+              merchantId: d.merchantId,
+              idempotencyKey,
+              idempotencyKeyExpiresAt: { gt: new Date() },
+            },
           });
           if (raced) {
             request.log.info({ idempotencyKey, paymentId: raced.id }, "Idempotency race lost — returning winner");
