@@ -21,6 +21,8 @@
  * read like an address can never collide with that address's bucket.
  */
 
+import { getClientIp } from "@bettapay/validation";
+
 export const MERCHANT_KEY_PREFIX = "m:";
 export const IP_KEY_PREFIX = "ip:";
 
@@ -67,23 +69,12 @@ export function normalizeIp(ip: string): string {
   return normalized;
 }
 
-/**
- * Client address as seen through a proxy.
- *
- * Mirrors the gateway's existing auth-reputation IP extraction so a client
- * is the same "who" to the rate limiter as it is to the IP-reputation
- * scorer: leftmost X-Forwarded-For entry, else the socket address.
- */
+/** Compatibility helper: socketIp is already Fastify's trusted client IP. */
 export function resolveClientIp(
-  forwardedFor: string | string[] | undefined,
+  _forwardedFor: string | string[] | undefined,
   socketIp: string,
 ): string {
-  const value = Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor;
-  if (value) {
-    const first = value.split(",")[0].trim();
-    if (first) return normalizeIp(first);
-  }
-  return normalizeIp(socketIp);
+  return normalizeIp(getClientIp({ ip: socketIp }));
 }
 
 /**
@@ -201,7 +192,7 @@ export function rateLimitIdentityOf(
 
   const identity = resolveRateLimitIdentity({
     merchantId,
-    ip: resolveClientIp(request.headers["x-forwarded-for"], request.ip),
+    ip: normalizeIp(getClientIp(request)),
   });
 
   request.rateLimitIdentity = identity;

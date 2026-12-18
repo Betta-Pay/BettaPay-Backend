@@ -139,7 +139,7 @@ test('getClientIp: X-Real-IP is ignored at depth 0 and used at depth 1 when X-Fo
   assert.strictEqual(getClientIp(requestWithBoth, 1), '203.0.113.9');
 });
 
-test('getClientIp: omitting argument falls back to parseTrustedProxyCount(process.env.TRUSTED_PROXY_COUNT)', () => {
+test('getClientIp: omitting proxy count trusts Fastify-resolved request.ip only', () => {
   const prev = process.env.TRUSTED_PROXY_COUNT;
   const request = {
     headers: { 'x-forwarded-for': '203.0.113.9, 10.0.0.2' },
@@ -148,13 +148,13 @@ test('getClientIp: omitting argument falls back to parseTrustedProxyCount(proces
 
   try {
     delete process.env.TRUSTED_PROXY_COUNT;
-    assert.strictEqual(getClientIp(request), '10.0.0.1', 'defaults to 0 when env unset');
+    assert.strictEqual(getClientIp(request), '10.0.0.1', 'uses request.ip when env unset');
 
     process.env.TRUSTED_PROXY_COUNT = '2';
-    assert.strictEqual(getClientIp(request), '203.0.113.9', 'reads depth 2 from env');
+    assert.strictEqual(getClientIp(request), '10.0.0.1', 'does not parse forwarded headers a second time');
 
     process.env.TRUSTED_PROXY_COUNT = '1';
-    assert.strictEqual(getClientIp(request), '10.0.0.2', 'reads depth 1 from env');
+    assert.strictEqual(getClientIp(request), '10.0.0.1', 'Fastify owns proxy-depth resolution');
 
     process.env.TRUSTED_PROXY_COUNT = 'invalid';
     assert.strictEqual(getClientIp(request), '10.0.0.1', 'defaults to 0 on invalid env');

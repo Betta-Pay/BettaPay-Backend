@@ -400,6 +400,16 @@ test('#1258: any id accepted by CreateMerchantBody is accepted by CreatePaymentB
   assert.equal(bulk.merchantId, realisticMerchantId);
 });
 
+test('Google-authenticated merchant IDs are accepted for payment creation', () => {
+  const merchantId = 'google_0123456789abcdef';
+  const payment = CreatePaymentBody.parse({
+    merchantId,
+    amount: '10.00',
+    asset: 'USDC',
+  });
+  assert.equal(payment.merchantId, merchantId);
+});
+
 test('#1258: a merchantId rejected by one schema is rejected by all of them identically', () => {
   const invalidMerchantId = 'not a valid merchant id';
   assert.throws(() => CreateMerchantBody.shape.id.parse(invalidMerchantId));

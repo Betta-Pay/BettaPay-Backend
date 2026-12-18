@@ -372,7 +372,7 @@ export type IdempotencyKey = z.infer<typeof IdempotencyKeySchema>;
 // slug could never be referenced in a payment request, and one created
 // with an arbitrary string could never be referenced in either. One shared
 // schema, applied everywhere a merchant id is accepted, makes every
-// registered merchant id usable consistently.
+// registered merchant id usable consistently, including generated `google_<hex>` ids.
 export const MerchantIdSchema = z
   .string()
   .min(1, "merchantId is required")
