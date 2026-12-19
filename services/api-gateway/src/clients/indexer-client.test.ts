@@ -28,22 +28,37 @@ function eventsBody(...types: string[]) {
   };
 }
 
-test('getPaymentEvents returns only PaymentCompleted events on success', async (t) => {
+test('getPaymentEvents returns payment lifecycle events on success', async (t) => {
   let calledUrl = '';
   const client = createIndexerClient({
     baseUrl: BASE,
     fetchImpl: async (url) => {
       calledUrl = String(url);
-      return jsonResponse(eventsBody(PAYMENT_COMPLETED_TYPE, 'SomethingElse', PAYMENT_COMPLETED_TYPE));
+      return jsonResponse(eventsBody(PAYMENT_COMPLETED_TYPE, 'SomethingElse', 'PaymentInitiated'));
     },
   });
 
   const events = await client.getPaymentEvents('merchant_1');
   t.ok(Array.isArray(events), 'returns an array');
-  t.equal(events!.length, 2, 'filters out non-PaymentCompleted topics');
+  t.equal(events!.length, 2, 'keeps PaymentInitiated and PaymentCompleted, filters other types');
   t.ok(calledUrl.includes('/api/events'), 'queries the indexer events endpoint');
   t.ok(calledUrl.includes('merchantId=merchant_1'), 'forwards merchantId');
-  t.ok(calledUrl.includes(`type=${PAYMENT_COMPLETED_TYPE}`), 'forwards type filter');
+  t.end();
+});
+
+test('getPaymentEvents forwards pagination params to the indexer (#1195)', async (t) => {
+  let calledUrl = '';
+  const client = createIndexerClient({
+    baseUrl: BASE,
+    fetchImpl: async (url) => {
+      calledUrl = String(url);
+      return jsonResponse(eventsBody(PAYMENT_COMPLETED_TYPE));
+    },
+  });
+
+  await client.getPaymentEvents('merchant_1', { page: 2, limit: 10 });
+  t.ok(calledUrl.includes('page=2'), 'forwards event page');
+  t.ok(calledUrl.includes('limit=10'), 'forwards event limit');
   t.end();
 });
 

@@ -57,6 +57,12 @@ export const DEFAULT_INDEXER_TIMEOUT_MS = 2_000;
 /** Event type identifying a completed payment on-chain. */
 export const PAYMENT_COMPLETED_TYPE: EventType = 'PaymentCompleted';
 
+/** Payment-lifecycle event types returned by getPaymentEvents (#1195). */
+export const PAYMENT_EVENT_TYPES: readonly EventType[] = [
+  'PaymentInitiated',
+  'PaymentCompleted',
+];
+
 export interface IndexerPaginationParams {
   page?: number;
   limit?: number;
@@ -65,7 +71,7 @@ export interface IndexerPaginationParams {
 
 export interface IndexerClient {
   /**
-   * Fetch on-chain `PaymentCompleted` events related to a merchant.
+   * Fetch on-chain payment-lifecycle events related to a merchant.
    *
    * @param merchantId      merchant whose events to fetch
    * @param incomingHeaders inbound request headers; tracing headers
@@ -140,11 +146,11 @@ export function createIndexerClient(options: IndexerClientOptions): IndexerClien
 
     // Auth (#117) + tracing (#118) headers for this inter-service call.
     const headers = propagateTracingHeaders(incomingHeaders, { ...authHeaders });
-    // The indexer filters by `?type=` server-side; `merchantId` is forwarded for
-    // forward-compatibility (ignored until the indexer decodes it). We still
-    // filter by the typed `event.type` client-side as a defensive backstop.
+    // `merchantId` is forwarded for forward-compatibility (ignored until the
+    // indexer decodes it). No `?type=` filter is requested: the indexer accepts
+    // a single type per request, so the payment-lifecycle types are applied
+    // client-side instead — otherwise PaymentInitiated events are dropped (#1195).
     const query = new URLSearchParams();
-    query.set('type', PAYMENT_COMPLETED_TYPE);
     query.set('merchantId', merchantId);
     if (paginationParams?.page !== undefined) {
       query.set('page', String(paginationParams.page));
@@ -191,7 +197,7 @@ export function createIndexerClient(options: IndexerClientOptions): IndexerClien
           : [];
       const events = rawEvents as IndexerEvent[];
 
-      return events.filter((e) => e?.type === PAYMENT_COMPLETED_TYPE);
+      return events.filter((e) => PAYMENT_EVENT_TYPES.includes(e?.type as EventType));
     } catch (err) {
       // Timeout (AbortError), network failure, or malformed JSON all degrade to
       // "no events available" rather than failing the payment lookup.

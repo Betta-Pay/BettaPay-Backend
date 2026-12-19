@@ -2575,7 +2575,20 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
-  const WebhookTestParams = z.object({ id: z.string().uuid() });
+  // #1193 — subscription ids are UUIDs from the indexer, but subscriptions
+  // created before that migration carry legacy "wh_"-prefixed 32-hex ids.
+  // Accept both so POST /api/webhooks/:id/test works for every subscription.
+  const WEBHOOK_SUBSCRIPTION_ID_PATTERN =
+    /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|wh_[0-9a-fA-F]{32})$/;
+
+  const WebhookTestParams = z.object({
+    id: z
+      .string()
+      .regex(
+        WEBHOOK_SUBSCRIPTION_ID_PATTERN,
+        "Invalid webhook id: must be a UUID or a legacy wh_<id>",
+      ),
+  });
 
   fastify.post<{ Params: { id: string } }>(
     "/api/webhooks/:id/test",
@@ -2586,7 +2599,10 @@ fastify.get('/api/admin/auth/ip-score', {
           type: "object",
           required: ["id"],
           properties: {
-            id: { type: "string", format: "uuid" },
+            id: {
+              type: "string",
+              pattern: WEBHOOK_SUBSCRIPTION_ID_PATTERN.source,
+            },
           },
         },
       },
@@ -2599,7 +2615,7 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(
             createErrorResponse(
               ErrorCodes.VALIDATION_ERROR,
-              "Invalid webhook id: must be a valid UUID",
+              "Invalid webhook id: must be a UUID or a legacy wh_<id>",
             ),
           );
       }
@@ -3566,8 +3582,15 @@ fastify.get('/api/admin/auth/ip-score', {
       }
       const query = PaymentListQuery.parse(request.query);
       const { status, from, to, limit, page, includeEvents, includeDeleted } = query;
-      const eventPage = parseInt((request.query as any)?.eventPage ?? "1", 10) || 1;
-      const eventLimit = parseInt((request.query as any)?.eventLimit ?? "10", 10) || 10;
+      // #1195 — validate event pagination and forward it to the indexer so the
+      // requested window is paged server-side rather than sliced from whatever
+      // the indexer happens to return first.
+      const { eventPage, eventLimit } = z
+        .object({
+          eventPage: z.coerce.number().int().min(1).default(1),
+          eventLimit: z.coerce.number().int().min(1).max(100).default(10),
+        })
+        .parse(request.query);
       const requestedMerchantId = (request.query as { merchantId?: string })
         .merchantId;
 
@@ -3633,6 +3656,7 @@ fastify.get('/api/admin/auth/ip-score', {
             const events = await indexerClient.getPaymentEvents(
               merchantId,
               request.headers,
+              { page: eventPage, limit: eventLimit },
             );
             return [merchantId, events] as const;
           }),
@@ -3644,10 +3668,13 @@ fastify.get('/api/admin/auth/ip-score', {
         if (!allEvents || allEvents.length === 0) {
           return { ...payment, events: null };
         }
-        // Apply event pagination: slice events based on eventPage and eventLimit
-        const startIdx = (eventPage - 1) * eventLimit;
-        const endIdx = startIdx + eventLimit;
-        const paginatedEvents = allEvents.slice(startIdx, endIdx);
+        // The indexer pages with the forwarded eventPage/eventLimit, so the
+        // returned events already are the requested window. Slice only when a
+        // response arrives unpaged (larger than one requested page).
+        const paginatedEvents =
+          allEvents.length > eventLimit
+            ? allEvents.slice((eventPage - 1) * eventLimit, eventPage * eventLimit)
+            : allEvents;
         return {
           ...payment,
           events: paginatedEvents,
@@ -4634,10 +4661,17 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
-  async function proxyFxUpstream(
+  async function proxyDownstream(
     request: FastifyRequest,
     reply: FastifyReply,
     path: string,
+    baseUrl: string,
+    options: {
+      headers?: Record<string, string>;
+      body?: unknown;
+      /** Maps a successful JSON response before it is relayed to the caller. */
+      transform?: (payload: unknown) => unknown;
+    } = {},
   ) {
     if (path.startsWith('//') || path.includes('://')) {
       return reply
@@ -4650,17 +4684,40 @@ fastify.get('/api/admin/auth/ip-score', {
         );
     }
 
-    const targetUrl = new URL(path, env.FX_ENGINE_URL).toString();
+    let targetUrl: string;
+    try {
+      targetUrl = new URL(path, baseUrl).toString();
+      validateUpstreamUrl(targetUrl);
+    } catch (err) {
+      if (err instanceof SsrfRejectedError) {
+        request.log.warn({ path, err: err.message }, "SSRF attempt rejected");
+        return reply
+          .code(403)
+          .send(
+            createErrorResponse(
+              ErrorCodes.FORBIDDEN,
+              "Request to internal host is not allowed",
+            ),
+          );
+      }
+      throw err;
+    }
+
+    const init: RequestInit = {
+      method: request.method,
+      headers: options.headers ?? {},
+    };
+    if (options.body !== undefined) {
+      init.body = JSON.stringify(options.body);
+      (init.headers as Record<string, string>)["content-type"] =
+        "application/json";
+    }
 
     try {
       const response = await fetchUpstream(
         request,
         targetUrl,
-        {
-          headers: {
-            'x-service-token': env.INTER_SERVICE_SECRET,
-          },
-        },
+        init,
         request.log,
         undefined,
         undefined,
@@ -4670,6 +4727,18 @@ fastify.get('/api/admin/auth/ip-score', {
       const body = await response.text();
       const contentType =
         response.headers.get("content-type") ?? "application/json";
+      if (options.transform && response.ok) {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(body);
+        } catch {
+          return reply.code(response.status).type(contentType).send(body);
+        }
+        return reply
+          .code(response.status)
+          .type(contentType)
+          .send(options.transform(payload));
+      }
       return reply.code(response.status).type(contentType).send(body);
     } catch (err) {
       if (err instanceof UpstreamTimeoutError) {
@@ -4681,6 +4750,14 @@ fastify.get('/api/admin/auth/ip-score', {
       }
       throw err;
     }
+  }
+
+  async function proxyFxUpstream(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    path: string,
+  ) {
+    return proxyDownstream(request, reply, path, env.FX_ENGINE_URL);
   }
 
   fastify.get("/api/rates", async (request, reply) => {
@@ -4766,10 +4843,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the new asset is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return reply.code(201).send({ data: asset });
       } catch (error: any) {
@@ -4835,10 +4909,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the update is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return { data: asset };
       } catch (error: any) {
@@ -4893,10 +4964,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the deletion is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return reply.code(204).send();
       } catch (error: any) {
@@ -4940,6 +5008,135 @@ fastify.get('/api/admin/auth/ip-score', {
       ).toString();
       const path = query ? `/api/quote?${query}` : "/api/quote";
       return proxyFxUpstream(request, reply, path);
+    },
+  );
+
+  // ============================================================================
+  // DOWNSTREAM PROXY ROUTES (#1192)
+  // ============================================================================
+
+  // Authenticated gateway access to the fx-engine and indexer flows that were
+  // previously only reachable by calling those services directly.
+
+  // GET /api/rates/history — historical FX rate lookup
+  fastify.get(
+    "/api/rates/history",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const query = new URLSearchParams(
+        request.query as Record<string, string>,
+      ).toString();
+      const path = query ? `/api/rates/history?${query}` : "/api/rates/history";
+      return proxyDownstream(request, reply, path, env.FX_ENGINE_URL);
+    },
+  );
+
+  // POST /api/quote/verify — verify a cached FX quote before using it
+  fastify.post(
+    "/api/quote/verify",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) =>
+      proxyDownstream(request, reply, "/api/quote/verify", env.FX_ENGINE_URL, {
+        body: request.body,
+      }),
+  );
+
+  const indexerAuthHeaders: Record<string, string> = env.INTER_SERVICE_SECRET
+    ? { "x-service-token": env.INTER_SERVICE_SECRET }
+    : {};
+
+  // GET /api/events — list indexed on-chain events
+  fastify.get(
+    "/api/events",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const query = new URLSearchParams(
+        request.query as Record<string, string>,
+      ).toString();
+      const path = query ? `/api/events?${query}` : "/api/events";
+      return proxyDownstream(request, reply, path, env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+      });
+    },
+  );
+
+  // GET /api/webhooks — list the caller's webhook subscriptions
+  fastify.get(
+    "/api/webhooks",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      return proxyDownstream(request, reply, "/api/webhooks", env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+        // The indexer lists every subscription; expose only the caller's own.
+        transform: (body) =>
+          Array.isArray(body)
+            ? body.filter(
+                (sub: { merchantId?: string | null }) =>
+                  sub?.merchantId === payload.merchantId,
+              )
+            : body,
+      });
+    },
+  );
+
+  // POST /api/webhooks — register a webhook subscription for the caller
+  fastify.post(
+    "/api/webhooks",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      return proxyDownstream(request, reply, "/api/webhooks", env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+        // A subscription always belongs to the authenticated merchant.
+        body: { ...body, merchantId: payload.merchantId },
+      });
+    },
+  );
+
+  // DELETE /api/webhooks/:id — unsubscribe a webhook
+  fastify.delete<{ Params: { id: string } }>(
+    "/api/webhooks/:id",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      const { id } = request.params;
+      if (!WEBHOOK_SUBSCRIPTION_ID_PATTERN.test(id)) {
+        return reply
+          .code(400)
+          .send(
+            createErrorResponse(
+              ErrorCodes.VALIDATION_ERROR,
+              "Invalid webhook id: must be a UUID or a legacy wh_<id>",
+            ),
+          );
+      }
+      return proxyDownstream(
+        request,
+        reply,
+        `/api/webhooks/${encodeURIComponent(id)}`,
+        env.INDEXER_URL,
+        {
+          // The indexer enforces ownership from the caller's merchant identity.
+          headers: {
+            ...indexerAuthHeaders,
+            "x-merchant-id": payload.merchantId ?? "",
+          },
+        },
+      );
     },
   );
 
