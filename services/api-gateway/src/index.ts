@@ -176,6 +176,9 @@ declare module "fastify" {
 // interface is generic, and merging a non-generic declaration into it is an
 // error.
 type AuthFailureMarkedRequest = FastifyRequest & { authFailed?: boolean };
+type ConcurrencyAcquiredRequest = FastifyRequest & {
+  __concurrencyAcquired?: boolean;
+};
 
 // #913 — payments listing bounds, named here so the route and its OpenAPI
 // schema cannot drift from the validation schema in @bettapay/validation.
@@ -1527,6 +1530,7 @@ export function buildApp(opts: AppOptions = {}) {
               ),
             );
         }
+        (request as ConcurrencyAcquiredRequest).__concurrencyAcquired = true;
       } catch (err) {
         request.log.error(
           { err, merchantId },
@@ -1539,6 +1543,10 @@ export function buildApp(opts: AppOptions = {}) {
   fastify.addHook(
     "onResponse",
     async (request: FastifyRequest) => {
+      const marked = request as ConcurrencyAcquiredRequest;
+      if (!marked.__concurrencyAcquired) return;
+      marked.__concurrencyAcquired = false;
+
       const merchantId = (request.user as any)?.merchantId;
       if (!merchantId) return;
 
