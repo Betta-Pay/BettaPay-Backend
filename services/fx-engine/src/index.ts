@@ -376,6 +376,36 @@ let lastSuccessfulFetch: number | null = null;
 let lastOverrideAt: number | null = null;
 let fallbackStartTime: number | null = null;
 const FX_FALLBACK_STATE_KEY = "fx:fallback_state";
+const RATE_OVERRIDE_KEY = "fx:rate_override";
+
+/**
+ * Valid admin rate overrides currently persisted in Redis (if any).
+ * Redis TTL clears expired overrides automatically.
+ */
+async function readRateOverrides(): Promise<Record<string, number>> {
+  try {
+    const raw = await redis.get(RATE_OVERRIDE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as { rates?: Record<string, unknown> };
+    const overrides: Record<string, number> = {};
+    for (const [currency, rate] of Object.entries(parsed.rates ?? {})) {
+      if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) continue;
+      if (!SUPPORTED_CURRENCIES.includes(currency)) continue;
+      overrides[currency] = rate;
+    }
+    return overrides;
+  } catch {
+    return {};
+  }
+}
+
+/** Overlay persisted admin overrides so they survive refreshes on every replica. */
+async function applyPersistedOverrides(rates: Record<string, number>): Promise<void> {
+  const overrides = await readRateOverrides();
+  for (const [currency, rate] of Object.entries(overrides)) {
+    rates[currency] = rate;
+  }
+}
 
 async function persistFallbackState(): Promise<void> {
   try {
@@ -704,6 +734,7 @@ async function refreshTick(): Promise<void> {
             validatedRates[currency] = rate;
           }
           if (Object.keys(validatedRates).length > 0) {
+            await applyPersistedOverrides(validatedRates);
             updateBaseRates(validatedRates, randomUUID());
             computedRateCache.clear();
           }
@@ -752,6 +783,7 @@ async function refreshTick(): Promise<void> {
               "Rate deviation guard rejected rates; old rates preserved",
             );
           }
+          await applyPersistedOverrides(merged);
           updateBaseRates(merged, batchId, newlyFetched);
           recordCircuitBreakerSuccess(fastify.log);
           fastify.log.info(
@@ -813,6 +845,7 @@ async function refreshTick(): Promise<void> {
           "Rate deviation guard rejected rates (stampede fallback); old rates preserved",
         );
       }
+      await applyPersistedOverrides(merged);
       updateBaseRates(merged, batchId, newlyFetched);
       recordCircuitBreakerSuccess(fastify.log);
     } else {
@@ -1487,7 +1520,7 @@ fastify.post<{ Body: unknown }>(
 
     // Store the override in Redis so all fx-engine replicas observe it
     await redis.set(
-      "fx:rate_override",
+      RATE_OVERRIDE_KEY,
       JSON.stringify({ rates: body.rates, overriddenAt: lastOverrideAt }),
       "PX",
       24 * 60 * 60 * 1000, // 24h TTL
@@ -2101,6 +2134,14 @@ const start = async () => {
 
     // Warm up cache from latest Redis snapshot (#232)
     await warmupCacheFromRedis();
+    // Honor admin rate overrides persisted in Redis so they apply on every replica.
+    {
+      const overrides = await readRateOverrides();
+      if (Object.keys(overrides).length > 0) {
+        Object.assign(cache.rates, overrides);
+        fastify.log.warn({ rates: overrides }, "Applied persisted admin rate overrides");
+      }
+    }
     // Seed the snapshot store so history is queryable from the very first request
     await storeRateSnapshot(cache.rates).catch((err) => {
       fastify.log.warn({ err }, "Failed to store initial rate snapshot");
