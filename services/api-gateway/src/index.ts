@@ -2903,7 +2903,7 @@ fastify.get('/api/admin/auth/ip-score', {
         d = CreatePaymentBody.parse(request.body);
       } catch (err) {
         if (err instanceof z.ZodError) {
-          const isPrecisionError = err.errors.some(
+          const isPrecisionError = err.issues.some(
             (issue) => issue.message === AMOUNT_PRECISION_ERROR,
           );
           return reply
@@ -2914,7 +2914,7 @@ fastify.get('/api/admin/auth/ip-score', {
                 isPrecisionError
                   ? "Amount has too many decimal places for the selected asset"
                   : "Invalid payment request",
-                err.errors,
+                err.issues,
               ),
             );
         }

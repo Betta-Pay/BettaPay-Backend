@@ -64,7 +64,7 @@ export const userSchema = z.object({
   email: z.string().email(),
   displayName: z.string().optional(),
   createdAt: isoDateString,
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 });
 
 export const GoogleAuthBody = z.object({
@@ -95,7 +95,7 @@ export const merchantSchema = z.object({
   // #317 — suspension status; 'active' by default. Suspended merchants cannot
   // create payments or settlements, but existing data remains readable.
   status: z.enum(["active", "suspended"]).default("active"),
-  settings: z.record(z.any()).optional(),
+  settings: z.record(z.string(), z.any()).optional(),
 });
 
 // Fee schedule item for per-asset fee configuration
@@ -128,7 +128,7 @@ export const transactionSchema = z.object({
   from: CurrencyCode.nullable(),
   to: CurrencyCode.nullable(),
   createdAt: isoDateString,
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 });
 
 export const paymentSchema = z.object({
@@ -140,7 +140,7 @@ export const paymentSchema = z.object({
   status: z.enum(["initiated", "completed", "failed", "cancelled"]),
   createdAt: isoDateString,
   reference: z.string().optional(),
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 });
 
 // Fee snapshot validation schema for settlement audit trail (#625)
@@ -297,7 +297,7 @@ export const DependencyHealth = z.object({
   latencyMs: z.number().optional(),
   healthy: z.boolean().optional(),
   serverVersion: z.string().nullable().optional(),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
 });
 export type DependencyHealth = z.infer<typeof DependencyHealth>;
 
@@ -340,7 +340,7 @@ export const AggregatedHealthResponse = z.object({
   lastDependencyCheck: z.string(),
   dependencies: z.array(DependencyHealth),
   upstream: z.array(DependencyHealth).optional(),
-  services: z.record(ServiceHealthSnapshot),
+  services: z.record(z.string(), ServiceHealthSnapshot),
 });
 export type AggregatedHealthResponse = z.infer<typeof AggregatedHealthResponse>;
 
@@ -662,8 +662,8 @@ export const BulkCancelPaymentsBody = z.object({
 export type BulkCancelPaymentsBody = z.infer<typeof BulkCancelPaymentsBody>;
 
 export const PaginationQuery = z.object({
-  page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(100).default(50),
+  page: z.coerce.number().int().min(1, "Number must be greater than or equal to 1").default(1),
+  limit: z.coerce.number().int().min(1).max(100, "Number must be less than or equal to 100").default(50),
 });
 export type PaginationQuery = z.infer<typeof PaginationQuery>;
 
