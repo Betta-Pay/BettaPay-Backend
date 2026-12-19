@@ -14,7 +14,7 @@ test('upstream-integration: GET /api/rates forwards request and propagates traci
     });
   };
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma() as any,
     logger: false,
     fetchImpl: fetchImpl as any, // Propagated for health check or custom endpoints if needed
@@ -54,7 +54,7 @@ test('upstream-integration: GET /api/currencies handles upstream errors graceful
     });
   };
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma() as any,
     logger: false,
   });
@@ -88,7 +88,7 @@ test('upstream-integration: GET /api/quote normalizes query parameters for upstr
     });
   };
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma() as any,
     logger: false,
   });
@@ -118,7 +118,7 @@ test('upstream-integration: fetchUpstream handling socket timeout', async (t) =>
     throw new TypeError('fetch failed');
   };
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma() as any,
     logger: false,
   });
@@ -151,7 +151,7 @@ test('upstream-integration: GET /api/quote rejects duplicate query keys', async 
     });
   };
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma() as any,
     logger: false,
   });

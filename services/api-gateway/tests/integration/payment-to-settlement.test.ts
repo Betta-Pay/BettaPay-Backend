@@ -290,7 +290,7 @@ test('Legacy gateway lifecycle coverage with mock settlement client', {
   });
 
   // 5. Build API Gateway with real Prisma and mock settlement client bridge
-  const app = buildApp({
+  const app = await buildApp({
     prisma,
     settlementClient: mockSettlementClient as any,
     logger: false,

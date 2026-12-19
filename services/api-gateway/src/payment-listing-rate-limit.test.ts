@@ -15,7 +15,7 @@ import { createMockPrisma, generateTestJwt } from './test-utils.js';
 process.env.AUTH_IP_THRESHOLD = '1000000';
 
 async function withApp(fn: (app: ReturnType<typeof buildApp>, token: string) => Promise<void>) {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: 'merchant-rate-test', ownerId: 'u-rate' });
   try {

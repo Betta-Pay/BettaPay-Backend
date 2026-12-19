@@ -53,7 +53,7 @@ function makeFakeRedis() {
 async function withApp(fn: (app: ReturnType<typeof buildApp>, token: string, redis: ReturnType<typeof makeFakeRedis>) => Promise<void>) {
   const prisma = makeMockPrisma();
   const redis = makeFakeRedis();
-  const app = buildApp({ prisma, redis: redis as any, logger: false });
+  const app = await buildApp({ prisma, redis: redis as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: MERCHANT_ID, ownerId: 'u-replay' });
   try {
@@ -154,7 +154,7 @@ test('POST /api/webhooks/:id/test: rejects invalid :id values with HTTP 400 with
       return { success: true, statusCode: 200 };
     },
   };
-  const app = buildApp({
+  const app = await buildApp({
     prisma,
     redis: redis as any,
     indexerClient: mockIndexer as any,
@@ -193,7 +193,7 @@ test('POST /api/webhooks/:id/test: valid UUID proxies normally to indexer servic
       return { success: true, statusCode: 200 };
     },
   };
-  const app = buildApp({
+  const app = await buildApp({
     prisma,
     redis: redis as any,
     indexerClient: mockIndexer as any,

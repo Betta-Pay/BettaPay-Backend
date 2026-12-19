@@ -38,7 +38,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const CSRF = { 'x-csrf-check': '1' };
 
 async function buildProbeApp() {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   app.post('/probe/slow-write', async () => {
     await sleep(300);
     return { ok: true };

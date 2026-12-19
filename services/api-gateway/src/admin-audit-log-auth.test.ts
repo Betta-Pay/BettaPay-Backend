@@ -11,7 +11,7 @@ import { createMockPrisma, createTestApp } from './test-utils.js';
 const AUTH_TOKEN = process.env.INTER_SERVICE_SECRET || 'dev-inter-service-secret';
 
 async function withApp(fn: (app: ReturnType<typeof buildApp>) => Promise<void>) {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
   try {
     await fn(app);

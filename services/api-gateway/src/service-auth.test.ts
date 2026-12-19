@@ -8,7 +8,7 @@ const env = validateEnv(process.env);
 const SECRET = env.INTER_SERVICE_SECRET || 'inter-service-secret-value';
 
 test('serviceAuth rejects requests with no x-service-token on gateway admin route (401)', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const res = await app.inject({ method: 'GET', url: '/api/admin/audit-log' });
 
   t.equal(res.statusCode, 401, 'missing token is unauthorized');
@@ -18,7 +18,7 @@ test('serviceAuth rejects requests with no x-service-token on gateway admin rout
 });
 
 test('serviceAuth rejects an incorrect token on gateway admin route (401)', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const res = await app.inject({
     method: 'GET',
     url: '/api/admin/audit-log',
@@ -31,7 +31,7 @@ test('serviceAuth rejects an incorrect token on gateway admin route (401)', asyn
 });
 
 test('serviceAuth accepts the correct token on gateway admin route', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const res = await app.inject({
     method: 'GET',
     url: '/api/admin/audit-log',
@@ -44,7 +44,7 @@ test('serviceAuth accepts the correct token on gateway admin route', async (t) =
 });
 
 test('serviceAuth rejects a token of a different length (no length leak) on gateway admin route', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const res = await app.inject({
     method: 'GET',
     url: '/api/admin/audit-log',
@@ -106,7 +106,7 @@ test('createServiceAuth rejects dev/test secrets when NODE_ENV=production (#548)
 test('serviceAuth accepts overlapping keys during rotation on gateway admin route', async (t) => {
   const oldSecret = 'old-gw-admin-secret-12345678';
   const newSecret = 'new-gw-admin-secret-12345678';
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false, interServiceSecret: [oldSecret, newSecret] });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false, interServiceSecret: [oldSecret, newSecret] });
 
   const resOld = await app.inject({
     method: 'GET',

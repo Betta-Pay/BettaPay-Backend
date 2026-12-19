@@ -478,7 +478,7 @@ export async function createTestApp(
   initialData: MockData = {}
 ) {
   const mockPrisma = overrides.prisma || (createMockPrisma(initialData) as any);
-  const app = buildApp({
+  const app = await buildApp({
     prisma: mockPrisma,
     settlementClient: createMockSettlementClient() as any,
     fxClient: createMockFxClient() as any,

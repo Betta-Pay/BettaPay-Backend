@@ -30,7 +30,7 @@ function jsonResponse(body: unknown, ok = true, status = 200): Response {
 test('GET /api/health/live always returns 200 (liveness probe)', async () => {
   const prisma = createMockPrisma() as any;
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma,
     logger: false,
     fetchImpl: (async () => { throw new Error('all downstream down'); }) as any
@@ -52,7 +52,7 @@ test('GET /api/health returns 503 when critical dependents fail (readiness probe
     throw new Error('database connection failed');
   };
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma,
     logger: false,
   });
@@ -80,7 +80,7 @@ test('GET /api/health/all aggregates downstream health with graceful degradation
     return jsonResponse(mockHealth('unknown', 'healthy'));
   };
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma,
     logger: false,
     fetchImpl: fetchImpl as any
@@ -104,7 +104,7 @@ test('GET /api/health/all aggregates downstream health with graceful degradation
 test('HEAD /api/health includes security hardening headers', async () => {
   const prisma = createMockPrisma() as any;
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma,
     logger: false,
     fetchImpl: (async () => jsonResponse(mockHealth('service', 'healthy'))) as any
@@ -139,7 +139,7 @@ test('HEAD /api/health includes security hardening headers', async () => {
 test('GET /api/health returns gateway dependency and upstream probes', async () => {
   const prisma = createMockPrisma() as any;
 
-  const app = buildApp({
+  const app = await buildApp({
     prisma,
     logger: false,
     fetchImpl: (async () => jsonResponse(mockHealth('service', 'healthy'))) as any

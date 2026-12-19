@@ -591,9 +591,8 @@ export function comparePaymentEvents(
 }
 
 // ── Route contracts ──────────────────────────────────────────────────────────
-// Exported so the tests can assert the published contract even though Fastify's
-// swagger plugin is registered without an await in this synchronous app factory
-// (a pre-existing limitation that leaves /api/docs/json empty).
+// Exported so the tests can assert the published OpenAPI contract for routes
+// whose schemas are declared here rather than inline.
 const ETAG_HEADER_DOC = {
   description:
     "Weak entity tag derived from the serialized deployments payload. Send " +
@@ -641,12 +640,34 @@ export const paymentEventsRouteSchema = {
     "deterministically by ledger sequence, then indexed timestamp, then " +
     "event id. Only the owning merchant or an admin may read them; other " +
     "callers receive 404 so the endpoint does not reveal whether a " +
-    "payment id exists.",
+    "payment id exists. When the indexer is unavailable the response is a " +
+    "structured 503 with Retry-After — never a fabricated empty trail.",
   params: {
     type: "object",
     required: ["id"],
     properties: {
       id: { type: "string", description: "Payment id." },
+    },
+  },
+  querystring: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      page: {
+        type: "integer",
+        minimum: 1,
+        description: "Page number forwarded to the indexer.",
+      },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 100,
+        description: "Page size forwarded to the indexer. Maximum 100.",
+      },
+      cursor: {
+        type: "string",
+        description: "Opaque cursor forwarded to the indexer.",
+      },
     },
   },
 };
@@ -876,7 +897,7 @@ export function normalizeAndValidateEmail(
   return { email: normalized, domain: domainPart };
 }
 
-export function buildApp(opts: AppOptions = {}) {
+export async function buildApp(opts: AppOptions = {}) {
   const fastify = Fastify({
     trustProxy: parseTrustedProxyCount(String(env.TRUSTED_PROXY_COUNT)),
     logger:
@@ -1063,7 +1084,7 @@ export function buildApp(opts: AppOptions = {}) {
     },
   });
 
-  fastify.register(swagger, {
+  await fastify.register(swagger, {
     openapi: {
       info: { title: "BettaPay API", version: SERVICE_VERSION },
       servers: [{ url: "http://localhost:3000" }],
@@ -1078,13 +1099,6 @@ export function buildApp(opts: AppOptions = {}) {
     async (_req, reply) => {
       const doc = fastify.swagger() as {
         paths?: Record<string, unknown>;
-      };
-      // @fastify/swagger is registered after the routes in this synchronous
-      // builder, so its onRoute hook misses them. Merge the payment listing
-      // path explicitly rather than serving a docs document with no routes.
-      doc.paths = {
-        ...(doc.paths ?? {}),
-        "/api/payments": doc.paths?.["/api/payments"] ?? PAYMENT_LIST_OPENAPI_PATH,
       };
       return reply.send(doc);
     },
@@ -1106,13 +1120,17 @@ export function buildApp(opts: AppOptions = {}) {
       rateLimitIdentityOf(request as RateLimitRequestLike, rateLimitVerify),
     );
 
-  // NOTE: this registration is retained only as the provider of the
-  // createRateLimit decorator used below. The plugin attaches its per-route
-  // enforcement via onRoute, which fires when routes are defined — but
-  // buildApp is synchronous and defines routes before the (unawaited) plugin
-  // executes, so the plugin's own hooks never attach to any route. Primary
-  // enforcement therefore happens explicitly in the hook below.
-  fastify.register(rateLimit, {
+  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
+  sharedRedis = redis;
+
+  // Rate-limit plugin backs `createRateLimit` and (via the shared Redis store)
+  // keeps counters consistent across replicas. `global: false` keeps the
+  // plugin's own per-route enforcement off so the merchant-aware hooks below
+  // remain the single increment point (Issue #559) — one counter per request.
+  await fastify.register(rateLimit, {
+    global: false,
+    redis,
+    skipOnError: true,
     max: GLOBAL_RATE_LIMIT_MAX,
     timeWindow: "1 minute",
     keyGenerator: merchantKeyGenerator,
@@ -1132,22 +1150,27 @@ export function buildApp(opts: AppOptions = {}) {
     },
   });
 
-  // Primary rate-limit enforcement (see NOTE above). One checker per route,
-  // each with its own store, keyed by merchant (Issue #559). Like the
-  // plugin's global:true contract — and the onSend mirror below — every
-  // route is limited unless it opts out via `config: { rateLimit: false }`;
-  // routes without an explicit override use the global max. On success the
-  // request passes through (the mirror writes the X-RateLimit-* headers). On
-  // exhaustion we 429 here with the gateway error envelope and a Retry-After,
-  // mirroring the plugin's 429 header shape.
+  // Primary rate-limit enforcement. One checker per route, keyed by merchant
+  // (Issue #559). Like the plugin's global:true contract — and the onSend
+  // header writer below — every route is limited unless it opts out via
+  // `config: { rateLimit: false }`; routes without an explicit override use
+  // the global max. On success the request passes through and the result is
+  // stashed on the request so onSend can emit X-RateLimit-* headers without a
+  // second increment. On exhaustion we 429 here with the gateway error
+  // envelope and a Retry-After, mirroring the plugin's 429 header shape.
   const GLOBAL_LIMITER_KEY = {};
   const primaryLimiters = new WeakMap<
     object,
     (req: any) => Promise<{
       isExceeded?: boolean;
       max?: number;
+      remaining?: number;
       ttlInSeconds?: number;
     }>
+  >();
+  const rateLimitResults = new WeakMap<
+    object,
+    { max?: number; remaining?: number; ttlInSeconds?: number }
   >();
   fastify.addHook("onRequest", async (request: any, reply: any) => {
     if (isRateLimitDisabled()) return;
@@ -1171,12 +1194,18 @@ export function buildApp(opts: AppOptions = {}) {
       }) as (req: any) => Promise<{
         isExceeded?: boolean;
         max?: number;
+        remaining?: number;
         ttlInSeconds?: number;
       }>;
       primaryLimiters.set(limiterKey, checkPrimary);
     }
 
     const result = await checkPrimary(request);
+    rateLimitResults.set(request, {
+      max: result.max,
+      remaining: result.remaining,
+      ttlInSeconds: result.ttlInSeconds,
+    });
     if (result.isExceeded === true) {
       const ttl = result.ttlInSeconds ?? 60;
       const max =
@@ -1259,19 +1288,10 @@ export function buildApp(opts: AppOptions = {}) {
   });
 
   // Exposes standard X-RateLimit-* response headers on every rate-limited
-  // route. The installed @fastify/rate-limit version tracks hit counts in a
-  // store that's private to its own onRequest hook, with no read-only "peek"
-  // API, so we mirror it with our own counter built from the same
-  // `createRateLimit` helper and the route's own (global or overridden) limit
-  // config. One `checkRateLimit` instance is cached per route so its counter
-  // persists (and accumulates) across requests exactly like the real one —
-  // both increment exactly once per request against the same max/window, so
-  // they always agree on the numbers. Routes opted out via
+  // route, sourced from the primary limiter's result (already counted once in
+  // the onRequest hook above) so the headers and the 429 threshold always
+  // describe the same bucket. Routes opted out via
   // `config: { rateLimit: false }` (e.g. health checks) are skipped.
-  const rateLimitCheckers = new WeakMap<
-    object,
-    ReturnType<typeof fastify.createRateLimit>
-  >();
 
   function parseWindowToSeconds(window: string | number | undefined): number {
     if (typeof window === 'number') {
@@ -1307,25 +1327,7 @@ export function buildApp(opts: AppOptions = {}) {
         return payload;
       }
 
-      let checkRateLimit = rateLimitCheckers.get(routeConfig);
-      if (!checkRateLimit) {
-        // Mirror the primary bucket exactly: same limits, same merchant-aware
-        // key (Issue #559) — otherwise the reported remaining would track a
-        // different bucket than the one enforcing the limit.
-        checkRateLimit = fastify.createRateLimit({
-          ...(typeof routeConfig.rateLimit === "object"
-            ? routeConfig.rateLimit
-            : {}),
-          keyGenerator: merchantKeyGenerator,
-        });
-        rateLimitCheckers.set(routeConfig, checkRateLimit);
-      }
-
-      const result = (await checkRateLimit(request)) as {
-        max?: number;
-        remaining?: number;
-        ttlInSeconds?: number;
-      };
+      const result = rateLimitResults.get(request) ?? {};
 
       const max =
         typeof result.max === "number"
@@ -1618,8 +1620,6 @@ export function buildApp(opts: AppOptions = {}) {
 
   // --- Wallet Auth Challenge Store ----------------------------------------------
   // #386 — exponential backoff retry strategy
-  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
-  sharedRedis = redis;
 
   const domainEvents =
     opts.domainEventsQueue ??
@@ -2980,7 +2980,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
         return updated;
       });
-      merchantCache.invalidate(id);
+      activeMerchantCache.invalidate(id);
       await redis.del(`merchant:${id}`).catch((err: unknown) => {
         request.log.warn(
           { err, merchantId: id },
@@ -3696,7 +3696,15 @@ fastify.get('/api/admin/auth/ip-score', {
   // Ownership: only the payment's merchant (or the configured admin) may read
   // the events. Non-owning callers receive the same 404 as an unknown id so the
   // endpoint cannot be used to probe which payment ids exist.
-  fastify.get<{ Params: { id: string } }>(
+  //
+  // Indexer availability: the client call is bounded by the indexer timeout and
+  // resolves to null on timeout/network/non-2xx. That surfaces as a structured
+  // 503 with Retry-After — never a fabricated empty trail — so callers can tell
+  // "no events" apart from "event index is down".
+  fastify.get<{
+    Params: { id: string };
+    Querystring: { page?: number; limit?: number; cursor?: string };
+  }>(
     "/api/payments/:id/events",
     {
       preValidation: [fastify.authenticate],
@@ -3724,19 +3732,23 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
       }
 
+      const { page, limit, cursor } = request.query;
       const events = await indexerClient.getPaymentEvents(
         payment.merchantId,
         request.headers,
+        { page, limit, cursor },
       );
       if (events === null) {
         // Do not return [] — that would claim the payment has no event trail
         // when the indexer is simply unreachable.
         return reply
           .code(503)
+          .header("Retry-After", "5")
           .send(
             createErrorResponse(
               ErrorCodes.GATEWAY_TIMEOUT,
               "Event index unavailable, please retry",
+              { service: "indexer", retryAfterSeconds: 5 },
             ),
           );
       }
@@ -5158,7 +5170,7 @@ const isDirectRun = Boolean(
     process.argv[1].endsWith("index.js")),
 );
 if (isDirectRun) {
-  mainApp = buildApp();
+  mainApp = await buildApp();
   installCrashHandlers(mainApp.log);
 
   // Served on its own port (see startMetricsServer), not the application
