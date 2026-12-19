@@ -1061,7 +1061,8 @@ const redisConn = new URL(env.REDIS_URL);
 const bullMqConnection = {
   host: redisConn.hostname,
   port: parseInt(redisConn.port || "6379", 10),
-  maxRetriesPerRequest: 3,
+  maxRetriesPerRequest: null,
+  enableReadyCheck: false,
   retryStrategy: (times: number) => {
     const delay = Math.min(Math.pow(2, times) * 100, 5_000);
     fastify.log.warn(
