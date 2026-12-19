@@ -30,7 +30,12 @@ const VALID_SETTLEMENT_RESPONSE = {
 };
 
 function jsonResponse(body: unknown, ok = true, status = 200): Response {
-  return { ok, status, json: async () => body } as unknown as Response;
+  return {
+    ok,
+    status,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => body,
+  } as unknown as Response;
 }
 
 // ── Contract: successful settlement creation ────────────────────────────────
@@ -48,34 +53,30 @@ test('contract: settlement-client parses valid settlement response', async (t) =
     asset: 'USDC',
   });
 
-  t.ok(result, 'returns a settlement object');
-  t.equal(result?.id, 'settlement_abc123', 'id matches');
-  t.equal(result?.merchantId, 'merchant_001', 'merchantId matches');
-  t.equal(result?.grossAmount, '1000.0000', 'grossAmount matches');
-  t.equal(result?.asset, 'USDC', 'asset matches');
-  t.ok(result?.status, 'status is present');
+  t.equal(result.status, 200, 'preserves downstream status');
+  t.equal(result.contentType, 'application/json', 'returns response content type');
+  t.same(result.body, VALID_SETTLEMENT_RESPONSE, 'preserves downstream response body');
+  t.equal((result.body as typeof VALID_SETTLEMENT_RESPONSE).data.id, 'settlement_abc123', 'id matches');
   t.end();
 });
 
 // ── Contract: error responses ───────────────────────────────────────────────
 
-test('contract: settlement-client throws on 503 service unavailable', async (t) => {
+test('contract: settlement-client preserves 503 service unavailable response', async (t) => {
   const client = createSettlementClient({
     baseUrl: BASE,
     serviceToken: 'test-secret',
     fetchImpl: async () => jsonResponse({ error: 'Service Unavailable' }, false, 503),
   });
 
-  try {
-    await client.createSettlement({
-      merchantId: 'merchant_001',
-      grossAmount: '1000.0000',
-      asset: 'USDC',
-    });
-    t.fail('should have thrown');
-  } catch (err) {
-    t.ok(err instanceof SettlementEngineUnavailableError, 'throws SettlementEngineUnavailableError');
-  }
+  const result = await client.createSettlement({
+    merchantId: 'merchant_001',
+    grossAmount: '1000.0000',
+    asset: 'USDC',
+  });
+
+  t.equal(result.status, 503, 'preserves downstream status');
+  t.same(result.body, { error: 'Service Unavailable' }, 'preserves downstream error body');
   t.end();
 });
 
