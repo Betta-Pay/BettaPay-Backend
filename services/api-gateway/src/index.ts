@@ -3581,8 +3581,15 @@ fastify.get('/api/admin/auth/ip-score', {
       }
       const query = PaymentListQuery.parse(request.query);
       const { status, from, to, limit, page, includeEvents, includeDeleted } = query;
-      const eventPage = parseInt((request.query as any)?.eventPage ?? "1", 10) || 1;
-      const eventLimit = parseInt((request.query as any)?.eventLimit ?? "10", 10) || 10;
+      // #1195 — validate event pagination and forward it to the indexer so the
+      // requested window is paged server-side rather than sliced from whatever
+      // the indexer happens to return first.
+      const { eventPage, eventLimit } = z
+        .object({
+          eventPage: z.coerce.number().int().min(1).default(1),
+          eventLimit: z.coerce.number().int().min(1).max(100).default(10),
+        })
+        .parse(request.query);
       const requestedMerchantId = (request.query as { merchantId?: string })
         .merchantId;
 
@@ -3648,6 +3655,7 @@ fastify.get('/api/admin/auth/ip-score', {
             const events = await indexerClient.getPaymentEvents(
               merchantId,
               request.headers,
+              { page: eventPage, limit: eventLimit },
             );
             return [merchantId, events] as const;
           }),
@@ -3659,10 +3667,13 @@ fastify.get('/api/admin/auth/ip-score', {
         if (!allEvents || allEvents.length === 0) {
           return { ...payment, events: null };
         }
-        // Apply event pagination: slice events based on eventPage and eventLimit
-        const startIdx = (eventPage - 1) * eventLimit;
-        const endIdx = startIdx + eventLimit;
-        const paginatedEvents = allEvents.slice(startIdx, endIdx);
+        // The indexer pages with the forwarded eventPage/eventLimit, so the
+        // returned events already are the requested window. Slice only when a
+        // response arrives unpaged (larger than one requested page).
+        const paginatedEvents =
+          allEvents.length > eventLimit
+            ? allEvents.slice((eventPage - 1) * eventLimit, eventPage * eventLimit)
+            : allEvents;
         return {
           ...payment,
           events: paginatedEvents,
