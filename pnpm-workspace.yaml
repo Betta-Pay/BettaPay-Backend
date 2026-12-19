@@ -10,5 +10,3 @@ allowBuilds:
   '@prisma/engines': true
   msgpackr-extract: true
   prisma: true
-
-pmOnFail: ignore
