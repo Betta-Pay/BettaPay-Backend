@@ -2980,7 +2980,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
         return updated;
       });
-      merchantCache.invalidate(id);
+      activeMerchantCache.invalidate(id);
       await redis.del(`merchant:${id}`).catch((err: unknown) => {
         request.log.warn(
           { err, merchantId: id },
