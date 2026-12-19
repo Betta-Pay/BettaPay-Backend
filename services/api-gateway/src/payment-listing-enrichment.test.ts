@@ -43,7 +43,7 @@ function eventsFor(merchantId: string): IndexerEvent[] {
 
 test('Payment listing: paginates and scopes to the authenticated merchant', async (t) => {
   const payments = [...makePayments('merchant-a', 2), ...makePayments('merchant-b', 3)];
-  const app = buildApp({ prisma: createMockPrisma({ payments }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ payments }) as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: 'merchant-a', ownerId: 'owner-a' });
 
@@ -67,7 +67,7 @@ test('Payment listing: paginates and scopes to the authenticated merchant', asyn
 });
 
 test('Payment listing: unauthenticated requests are rejected with 401', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma({ payments: makePayments('merchant-a', 2) }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ payments: makePayments('merchant-a', 2) }) as any, logger: false });
   await app.ready();
 
   const res = await app.inject({ method: 'GET', url: '/api/payments' });
@@ -86,7 +86,7 @@ test('Payment listing: without includeEvents the indexer is never queried', asyn
     },
   };
   const payments = makePayments('merchant-a', 5);
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma({ payments }) as any,
     indexerClient: indexer,
     logger: false,
@@ -121,7 +121,7 @@ test('Payment listing bulk enrichment: one indexer call per page regardless of p
   // 20 payments, all for the same merchant — the naive per-payment approach
   // would call the indexer 20 times.
   const payments = makePayments('merchant-a', 20);
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma({ payments }) as any,
     indexerClient: indexer,
     logger: false,
@@ -160,7 +160,7 @@ test('Payment listing bulk enrichment: batches per unique merchantId, not per pa
   };
   // 2 merchants, 5 payments each = 10 payments across 2 distinct merchants.
   const payments = [...makePayments('merchant-a', 5), ...makePayments('merchant-b', 5)];
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma({ payments }) as any,
     indexerClient: indexer,
     logger: false,
@@ -194,7 +194,7 @@ test('Payment listing bulk enrichment: indexer unavailability degrades every pay
     },
   };
   const payments = makePayments('merchant-a', 3);
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma({ payments }) as any,
     indexerClient: indexer,
     logger: false,

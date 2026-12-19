@@ -11,7 +11,7 @@ import { buildApp } from './index.js';
 import { createMockPrisma, generateTestJwt } from './test-utils.js';
 
 async function withApp(fn: (app: ReturnType<typeof buildApp>, token: string) => Promise<void>) {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: 'merch-dur-test', ownerId: 'u-dur' });
   try {

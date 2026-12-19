@@ -4,7 +4,7 @@ import { createMockPrisma } from './test-utils.js';
 import { GATEWAY_TIMEOUT_CONFIG } from './timeout-config.js';
 
 test('Fastify uses the documented request and connection timeouts on the gateway app', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   t.equal((app.initialConfig as any).requestTimeout, GATEWAY_TIMEOUT_CONFIG.requestTimeoutMs, 'requestTimeout uses centralized config');
   t.equal((app.initialConfig as any).connectionTimeout, GATEWAY_TIMEOUT_CONFIG.connectionTimeoutMs, 'connectionTimeout uses centralized config');
   await app.close();
@@ -12,7 +12,7 @@ test('Fastify uses the documented request and connection timeouts on the gateway
 });
 
 test('gateway routes expose centralized timeout metadata', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
 
   const routes = [
     '/api/deployments',

@@ -371,7 +371,7 @@ async function withApp(
   merchants: any[] = [],
 ) {
   const restore = stubRedis(redis);
-  const app = buildApp({ prisma: createMockPrisma({ merchants }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ merchants }) as any, logger: false });
   try {
     await app.ready();
     await fn(app);
@@ -582,7 +582,7 @@ test('the challenge routes report 503 when Redis is unreachable', async (t) => {
     sinon.stub(Redis.prototype, 'getdel').rejects(new Error('Redis connection failed')),
     sinon.stub(Redis.prototype, 'get').rejects(new Error('Redis connection failed')),
   ];
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
 
   try {
     await app.ready();

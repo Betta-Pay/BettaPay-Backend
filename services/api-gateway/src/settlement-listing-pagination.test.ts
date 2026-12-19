@@ -37,7 +37,7 @@ function makeSettlements(merchantId: string, count: number): FakeSettlement[] {
 
 test('Settlement listing pagination: page 1 of 3 (13 total, limit 5)', async (t) => {
   const settlements = makeSettlements('merchant-1', 13);
-  const app = buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: 'merchant-1', ownerId: 'owner-1' });
 
@@ -63,7 +63,7 @@ test('Settlement listing pagination: page 1 of 3 (13 total, limit 5)', async (t)
 
 test('Settlement listing pagination: page 3 of 3 (13 total, limit 5)', async (t) => {
   const settlements = makeSettlements('merchant-1', 13);
-  const app = buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: 'merchant-1', ownerId: 'owner-1' });
 
@@ -86,7 +86,7 @@ test('Settlement listing pagination: page 3 of 3 (13 total, limit 5)', async (t)
 });
 
 test('Settlement listing pagination: total 0 gives totalPages 0 and hasNext false', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma({ settlements: [] }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ settlements: [] }) as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: 'merchant-empty', ownerId: 'owner-1' });
 
@@ -108,7 +108,7 @@ test('Settlement listing pagination: total 0 gives totalPages 0 and hasNext fals
 
 test('Settlement listing pagination: limit above 100 is rejected with 400', async (t) => {
   const settlements = makeSettlements('merchant-1', 5);
-  const app = buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: 'merchant-1', ownerId: 'owner-1' });
 
@@ -126,7 +126,7 @@ test('Settlement listing pagination: limit above 100 is rejected with 400', asyn
 
 test('Settlement listing scope: merchant JWT ignores a foreign merchantId query param', async (t) => {
   const settlements = [...makeSettlements('merchant-a', 2), ...makeSettlements('merchant-b', 3)];
-  const app = buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, { merchantId: 'merchant-a', ownerId: 'owner-a' });
 
@@ -151,7 +151,7 @@ test('Settlement listing scope: merchant JWT ignores a foreign merchantId query 
 
 test('Settlement listing scope: service-auth may filter by merchantId', async (t) => {
   const settlements = [...makeSettlements('merchant-a', 2), ...makeSettlements('merchant-b', 3)];
-  const app = buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
 
   const res = await app.inject({
     method: 'GET',
@@ -173,7 +173,7 @@ test('Settlement listing scope: service-auth may filter by merchantId', async (t
 
 test('Settlement listing scope: unauthenticated requests are rejected with 401', async (t) => {
   const settlements = makeSettlements('merchant-a', 2);
-  const app = buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma({ settlements }) as any, logger: false });
 
   const res = await app.inject({
     method: 'GET',
@@ -188,7 +188,7 @@ test('Settlement listing scope: unauthenticated requests are rejected with 401',
 
 test('Settlement listing parses includeDeleted strictly and restricts deleted records', async (t) => {
   const settlements = makeSettlements('deleted-merchant', 1);
-  const app = buildApp({
+  const app = await buildApp({
     prisma: createMockPrisma({
       settlements,
       merchants: [{ id: 'deleted-merchant', deletedAt: new Date() }],
@@ -247,7 +247,7 @@ test('Settlement listing parses includeDeleted strictly and restricts deleted re
 });
 
 test('Settlement listing rejects page offsets above the maximum', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
   const token = generateTestJwt(app, {
     merchantId: 'merchant-1',

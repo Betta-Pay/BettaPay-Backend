@@ -336,7 +336,7 @@ test('the nested per-IP ceiling caps merchants sharing one address', async (t) =
 // ── The real gateway ───────────────────────────────────────────────────────
 
 test('the gateway keys its own limits per merchant', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
 
   const tokenA = app.jwt.sign({ merchantId: 'merchant-a', ownerId: 'owner-a', jti: 'jti-a' });
@@ -377,7 +377,7 @@ test('the gateway keys its own limits per merchant', async (t) => {
 });
 
 test('the gateway enforces its per-route limit per merchant', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
 
   // /api/auth/wallet/verify carries a 30-per-minute route override.
@@ -420,7 +420,7 @@ test('the gateway enforces its per-route limit per merchant', async (t) => {
 });
 
 test('the gateway keys anonymous traffic per IP', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
 
   const call = (ip: string) =>

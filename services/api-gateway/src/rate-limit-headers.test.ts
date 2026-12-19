@@ -3,7 +3,7 @@ import { buildApp } from './index.js';
 import { createMockPrisma } from './test-utils.js';
 
 test('rate-limited route: first request includes X-RateLimit-* headers with Remaining = Limit - 1', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
 
   const res = await app.inject({
     method: 'POST',
@@ -25,7 +25,7 @@ test('rate-limited route: first request includes X-RateLimit-* headers with Rema
 });
 
 test('rate-limited route: exhausting the limit yields Remaining = 0 with a future Reset', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
 
   // /api/settlements is configured with { max: 100, timeWindow: '1 minute' }.
   let last;
@@ -46,7 +46,7 @@ test('rate-limited route when rate limiting disabled: emits headers and does not
   process.env.RATE_LIMIT_ENABLED = 'false';
 
   try {
-    const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+    const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
 
     const res = await app.inject({
       method: 'POST',
@@ -67,7 +67,7 @@ test('rate-limited route when rate limiting disabled: emits headers and does not
 });
 
 test('non-rate-limited route: health endpoint omits X-RateLimit-* headers', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
 
   const res = await app.inject({ method: 'GET', url: '/api/health' });
 

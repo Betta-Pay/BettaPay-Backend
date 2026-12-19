@@ -17,14 +17,14 @@ function gzipJsonOfExactSize(targetBytes: number): Buffer {
 }
 
 test('Fastify uses the configured request body size limits on gateway app', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   t.equal(app.initialConfig.bodyLimit, 1_048_576, 'bodyLimit is configured to exactly 1,048,576 bytes (1MB)');
   await app.close();
   t.end();
 });
 
 test('payload above limit is rejected with HTTP 413 on gateway app', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const payload = 'a'.repeat(BODY_LIMIT + 1);
 
   const response = await app.inject({
@@ -46,7 +46,7 @@ test('payload above limit is rejected with HTTP 413 on gateway app', async (t) =
 });
 
 test('gzip body decompressing to ~500KB is accepted', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const payload = gzipJson({ address: 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H', padding: 'a'.repeat(500_000) });
 
   const response = await app.inject({
@@ -66,7 +66,7 @@ test('gzip body decompressing to ~500KB is accepted', async (t) => {
 });
 
 test('gzip body decompressing to ~1.5MB is rejected with 413', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const payload = gzipJson({ address: 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H', padding: 'a'.repeat(1_500_000) });
 
   const response = await app.inject({
@@ -86,7 +86,7 @@ test('gzip body decompressing to ~1.5MB is rejected with 413', async (t) => {
 });
 
 test('invalid gzip stream is rejected with 400', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const payload = Buffer.from('this is not a valid gzip stream');
 
   const response = await app.inject({
@@ -106,7 +106,7 @@ test('invalid gzip stream is rejected with 400', async (t) => {
 });
 
 test('gzip body decompressing to exactly 1 MB is accepted', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const payload = gzipJsonOfExactSize(BODY_LIMIT);
 
   const response = await app.inject({
@@ -126,7 +126,7 @@ test('gzip body decompressing to exactly 1 MB is accepted', async (t) => {
 });
 
 test('gzip body decompressing to 1 MB + 1 byte is rejected with 413', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const payload = gzipJsonOfExactSize(BODY_LIMIT + 1);
 
   const response = await app.inject({
@@ -146,7 +146,7 @@ test('gzip body decompressing to 1 MB + 1 byte is rejected with 413', async (t) 
 });
 
 test('Content-Encoding: identity skips decompression', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   const payload = JSON.stringify({ address: 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H' });
 
   const response = await app.inject({
@@ -176,7 +176,7 @@ const MUTATING_ROUTES: { method: string; url: string; description: string; auth?
 for (const route of MUTATING_ROUTES) {
   test(`413 on oversized body for ${route.method} ${route.description}`, async (t) => {
     const prisma = createMockPrisma() as any;
-    const app = buildApp({
+    const app = await buildApp({
       prisma,
       logger: false,
       settlementClient: createMockSettlementClient() as any,
