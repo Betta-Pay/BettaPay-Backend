@@ -64,9 +64,9 @@ model Payment {
   reference               String?
   createdAt               DateTime      @default(now())
   // Idempotency support: optional client-supplied key with 24-hour TTL.
-  // The @unique constraint is the database-level race guard that prevents
-  // duplicate creation even under concurrent requests.
-  idempotencyKey          String?       @unique
+  // Idempotency keys are unique within a merchant and payload-bound.
+  idempotencyKey          String?
+  idempotencyPayloadHash  String?
   idempotencyKeyExpiresAt DateTime?
   // FX conversion metadata (populated when convertTo is supplied at creation)
   convertTo               String?
@@ -78,6 +78,7 @@ model Payment {
   @@index([merchantId, createdAt(sort: Desc)])
   @@index([merchantId, status, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
+  @@unique([merchantId, idempotencyKey])
   // #622 — supports the idempotency-key cleanup job's scan for expired keys.
   @@index([idempotencyKeyExpiresAt])
 }

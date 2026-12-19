@@ -1958,16 +1958,9 @@ fastify.post<{ Body: z.infer<typeof WalletVerifyBody> }>('/api/auth/wallet/verif
 });
 
 fastify.get('/api/admin/auth/ip-score', {
-  preValidation: env.ADMIN_API_KEY
-    ? [fastify.adminAuth]
-    : [fastify.authenticate],
+  // All administrative and merchant moderation routes use serviceAuth.
+  preValidation: [fastify.serviceAuth],
 }, async (request, reply) => {
-  if (!env.ADMIN_API_KEY) {
-    const payload = request.user as MerchantJwtPayload;
-    if (payload.merchantId !== env.ADMIN_ADDRESS) {
-      return reply.code(403).send(createErrorResponse(ErrorCodes.FORBIDDEN, 'Forbidden'));
-    }
-  }
 
   const { ip } = AuthIpScoreQuery.parse(request.query ?? {});
   return { ip, score: await getAuthIpScore(ip) };
@@ -2836,7 +2829,8 @@ fastify.get('/api/admin/auth/ip-score', {
         request.log.warn({ err, merchantId: id }, "Merchant cache invalidation failed (non-fatal)");
       });
 
-      return reply.code(200).send({ data: { merchant: updated } });
+      const { secretHash: _secretHash, ...safeMerchant } = updated;
+      return reply.code(200).send({ data: { merchant: safeMerchant } });
     },
   );
 
@@ -2976,17 +2970,28 @@ fastify.get('/api/admin/auth/ip-score', {
           );
       }
 
-      // ── 3. Idempotency check: look for a non-expired record with the same key ───
+      const payloadHash = idempotencyKey === null
+        ? null
+        : crypto.createHash("sha256").update(JSON.stringify(d)).digest("hex");
+
+      // ── 3. Idempotency is scoped to this merchant and request payload ─────────
       if (idempotencyKey !== null) {
         const now = new Date();
         const existing = await prisma.payment.findFirst({
           where: {
+            merchantId: d.merchantId,
             idempotencyKey,
             idempotencyKeyExpiresAt: { gt: now },
           },
         });
 
         if (existing) {
+          if (existing.idempotencyPayloadHash !== payloadHash) {
+            return reply.code(409).send(createErrorResponse(
+              ErrorCodes.INVALID_REQUEST,
+              "Idempotency-Key was already used with a different payload",
+            ));
+          }
           request.log.info(
             { idempotencyKey, paymentId: existing.id },
             "Idempotency hit — returning cached payment",
@@ -3040,7 +3045,13 @@ fastify.get('/api/admin/auth/ip-score', {
               reference: d.reference,
               status: "initiated",
               idempotencyKey: idempotencyKey ?? undefined,
+              idempotencyPayloadHash: payloadHash ?? undefined,
               idempotencyKeyExpiresAt: idempotencyKeyExpiresAt ?? undefined,
+              convertTo: fxQuote?.to ?? undefined,
+              convertedAmount: fxQuote?.result ?? undefined,
+              fxRate: fxQuote?.rate ?? undefined,
+              fxQuoteId: fxQuote?.quoteId ?? undefined,
+              fxQuoteExpiresAt: fxQuote?.expiresAt ? new Date(fxQuote.expiresAt) : undefined,
             },
           });
           await logAuditEvent(
@@ -3060,9 +3071,15 @@ fastify.get('/api/admin/auth/ip-score', {
           err.code === "P2002"
         ) {
           const raced = await prisma.payment.findFirst({
-            where: { idempotencyKey, idempotencyKeyExpiresAt: { gt: new Date() } },
+            where: { merchantId: d.merchantId, idempotencyKey, idempotencyKeyExpiresAt: { gt: new Date() } },
           });
           if (raced) {
+            if (raced.idempotencyPayloadHash !== payloadHash) {
+              return reply.code(409).send(createErrorResponse(
+                ErrorCodes.INVALID_REQUEST,
+                "Idempotency-Key was already used with a different payload",
+              ));
+            }
             request.log.info({ idempotencyKey, paymentId: raced.id }, "Idempotency race lost — returning winner");
             return reply.code(200).send({ data: raced });
           }
