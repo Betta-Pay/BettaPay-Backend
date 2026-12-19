@@ -288,6 +288,15 @@ export function validateUpstreamUrl(urlString: string): URL {
   return parsed;
 }
 
+export interface FetchUpstreamOptions {
+  /**
+   * Set for calls to trusted, operator-configured service base URLs
+   * (e.g. FX_ENGINE_URL) which may legitimately resolve to localhost or
+   * private VPC addresses. Skips the public-webhook SSRF host check.
+   */
+  trusted?: boolean;
+}
+
 export async function fetchUpstream(
   request: FastifyRequest,
   url: string,
@@ -296,8 +305,11 @@ export async function fetchUpstream(
   defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   maxTimeoutMs = MAX_REQUEST_TIMEOUT_MS,
   minTimeoutMs = MIN_REQUEST_TIMEOUT_MS,
+  options?: FetchUpstreamOptions,
 ): Promise<Response> {
-  validateUpstreamUrl(url);
+  if (!options?.trusted) {
+    validateUpstreamUrl(url);
+  }
 
   const { signal, cleanup } = createDownstreamAbortSignal(
     request,

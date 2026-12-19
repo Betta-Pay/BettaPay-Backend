@@ -133,7 +133,7 @@ import { PrismaClient, Prisma } from "@prisma/client";
 import pg from "pg";
 import helmet from "@fastify/helmet";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { fetchUpstream, UpstreamTimeoutError, SsrfRejectedError, validateUpstreamUrl } from "./upstream-fetch.js";
+import { fetchUpstream, UpstreamTimeoutError } from "./upstream-fetch.js";
 import {
   CONNECTION_TIMEOUT_MS,
   GATEWAY_TIMEOUT_CONFIG,
@@ -4546,27 +4546,23 @@ fastify.get('/api/admin/auth/ip-score', {
         );
     }
 
-    let targetUrl: string;
-    try {
-      targetUrl = new URL(path, env.FX_ENGINE_URL).toString();
-      validateUpstreamUrl(targetUrl);
-    } catch (err) {
-      if (err instanceof SsrfRejectedError) {
-        request.log.warn({ path, err: err.message }, "SSRF attempt rejected");
-        return reply
-          .code(403)
-          .send(
-            createErrorResponse(
-              ErrorCodes.FORBIDDEN,
-              "Request to internal host is not allowed",
-            ),
-          );
-      }
-      throw err;
-    }
+    const targetUrl = new URL(path, env.FX_ENGINE_URL).toString();
 
     try {
-      const response = await fetchUpstream(request, targetUrl, {}, request.log);
+      const response = await fetchUpstream(
+        request,
+        targetUrl,
+        {
+          headers: {
+            'x-service-token': env.INTER_SERVICE_SECRET,
+          },
+        },
+        request.log,
+        undefined,
+        undefined,
+        undefined,
+        { trusted: true },
+      );
       const body = await response.text();
       const contentType =
         response.headers.get("content-type") ?? "application/json";
