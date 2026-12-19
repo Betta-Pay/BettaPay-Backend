@@ -1574,7 +1574,7 @@ export async function buildApp(opts: AppOptions = {}) {
   // Zod validation runs inside route handlers after this global preHandler, so
   // schemas receive trimmed, control-character-free, NFC-normalized strings.
 
-  auditRouteAuthPolicy(fastify);
+  auditRouteAuthPolicy(fastify, { mode: "enforce" });
 
   // Persist authentication rejections to the audit log (#665). Auth probing was
   // log-only, so security review had no queryable rejection history; this adds
@@ -3668,28 +3668,32 @@ fastify.get('/api/admin/auth/ip-score', {
   fastify.get<{
     Params: { id: string };
     Querystring: { includeEvents?: string };
-  }>("/api/payments/:id", async (request, reply) => {
-    const { id } = request.params;
-    const payment = await prisma.payment.findUnique({ where: { id } });
-    if (!payment)
-      return reply
-        .code(404)
-        .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
+  }>(
+    "/api/payments/:id",
+    { preValidation: [fastify.authenticate] },
+    async (request, reply) => {
+      const { id } = request.params;
+      const payment = await prisma.payment.findUnique({ where: { id } });
+      if (!payment)
+        return reply
+          .code(404)
+          .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
 
-    // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
-    // enrichment source only: if it is unavailable, `events` is null and the
-    // payment is still returned so the endpoint never fails on indexer issues.
-    if (request.query.includeEvents === "true") {
-      // Forward tracing headers so the indexer call is part of the same trace (#118).
-      const events = await indexerClient.getPaymentEvents(
-        payment.merchantId,
-        request.headers,
-      );
-      return { data: { ...payment, events } };
-    }
+      // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
+      // enrichment source only: if it is unavailable, `events` is null and the
+      // payment is still returned so the endpoint never fails on indexer issues.
+      if (request.query.includeEvents === "true") {
+        // Forward tracing headers so the indexer call is part of the same trace (#118).
+        const events = await indexerClient.getPaymentEvents(
+          payment.merchantId,
+          request.headers,
+        );
+        return { data: { ...payment, events } };
+      }
 
-    return { data: payment };
-  });
+      return { data: payment };
+    },
+  );
 
   // GET /api/payments/:id/events — ordered on-chain event trail for one payment.
   //
@@ -5007,6 +5011,7 @@ export async function warmupDownstreamServices(
 let mainApp: ReturnType<typeof Fastify> | null = null;
 let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
 let mainWebhookQueue: ReturnType<typeof createWebhookQueue> | null = null;
+let redisMemoryMonitor: ReturnType<typeof startRedisMemoryMonitor> | null = null;
 let shuttingDown = false;
 
 export function setSharedPgPool(pool: pg.Pool | null): void {
@@ -5048,6 +5053,12 @@ export async function shutdown(signal: string, exitProcess: boolean = true) {
     // Stop crons first so no new jobs are enqueued
     stopAbandonedPaymentsCron();
     stopIdempotencyKeyCleanupCron();
+
+    // Stop the Redis memory monitor (#1205) so no timer outlives shutdown
+    if (redisMemoryMonitor) {
+      redisMemoryMonitor.stop();
+      redisMemoryMonitor = null;
+    }
 
     // Close the webhook queue after crons stop, before Prisma disconnect
     if (mainWebhookQueue) {
@@ -5141,7 +5152,7 @@ const start = async () => {
     await warmupDownstreamServices(env, app.log);
 
     // #387 — Redis memory monitoring
-    startRedisMemoryMonitor(redis, app.log);
+    redisMemoryMonitor = startRedisMemoryMonitor(redis, app.log);
 
     if (process.env.NODE_ENV !== "test") {
       const webhookQueue = createWebhookQueue("gateway-expired-webhooks", {

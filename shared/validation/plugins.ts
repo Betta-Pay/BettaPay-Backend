@@ -103,9 +103,13 @@ export function redactPiiFromDetails(details: unknown): unknown {
   });
 }
 
+// Filesystem stack paths (…/src/index.ts, /usr/lib/….js) are redacted, but
+// API route paths (/api/…) must survive so error messages keep their URL
+// context. The regex below requires a directory component (dir/file.ext) to
+// avoid matching bare filenames, and sanitizeErrorMessage skips /api/ matches.
 const LEAK_PATTERNS = [
   /node_modules[/\\]/g,
-  /\/[a-zA-Z0-9_/.-]+\.(ts|js|json)/g,
+  /\/[\w.-]+\/[\w/.-]*\.(?:ts|js|json)/g,
   /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET/gi,
   /postgres(ql)?(ql)?|mysql|redis|mongodb/gi,
   /at\s+\S+\s+\([^)]*\)/g,
@@ -116,7 +120,9 @@ const LEAK_PATTERNS = [
 export function sanitizeErrorMessage(message: string): string {
   let sanitized = message;
   for (const pattern of LEAK_PATTERNS) {
-    sanitized = sanitized.replace(pattern, '[FILTERED]');
+    sanitized = sanitized.replace(pattern, (match) =>
+      match.startsWith('/api/') ? match : '[FILTERED]',
+    );
   }
   return sanitized;
 }
@@ -178,11 +184,11 @@ export function registerErrorHandler(fastify: FastifyInstance, customLogger?: Fa
     );
   });
 
-  // Belt-and-suspenders: Fastify's onError lifecycle hook fires after the
-  // error handler has run. We use it to catch any error that reaches this
-  // stage without already having been converted to a response (e.g. errors
-  // thrown inside reply serialization or other hooks). If the reply has
-  // already been sent this is a no-op.
+  // Fastify's onError lifecycle hook fires after the error handler has run.
+  // It must never send a response — reply.send() here triggers
+  // FST_ERR_SEND_UNDEFINED_ERR or corrupts an already-sent reply. The
+  // fallback error envelope (500 + referenceId) is produced by the
+  // setErrorHandler above; this hook only records the panic for observability.
   fastify.addHook('onError', async (request, reply, error) => {
     if (reply.sent) return;
 
@@ -194,15 +200,6 @@ export function registerErrorHandler(fastify: FastifyInstance, customLogger?: Fa
     logger.error(
       { err: errObj, reqId: request.id, referenceId, errorClass, stack: errObj.stack },
       'Panic recovery: unhandled error reached onError hook',
-    );
-
-    return reply.code(500).send(
-      createErrorResponse(
-        ErrorCodes.INTERNAL_ERROR,
-        'Internal Server Error',
-        { referenceId },
-        request.id,
-      ),
     );
   });
 }
