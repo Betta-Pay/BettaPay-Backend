@@ -640,12 +640,34 @@ export const paymentEventsRouteSchema = {
     "deterministically by ledger sequence, then indexed timestamp, then " +
     "event id. Only the owning merchant or an admin may read them; other " +
     "callers receive 404 so the endpoint does not reveal whether a " +
-    "payment id exists.",
+    "payment id exists. When the indexer is unavailable the response is a " +
+    "structured 503 with Retry-After — never a fabricated empty trail.",
   params: {
     type: "object",
     required: ["id"],
     properties: {
       id: { type: "string", description: "Payment id." },
+    },
+  },
+  querystring: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      page: {
+        type: "integer",
+        minimum: 1,
+        description: "Page number forwarded to the indexer.",
+      },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 100,
+        description: "Page size forwarded to the indexer. Maximum 100.",
+      },
+      cursor: {
+        type: "string",
+        description: "Opaque cursor forwarded to the indexer.",
+      },
     },
   },
 };
@@ -3674,7 +3696,15 @@ fastify.get('/api/admin/auth/ip-score', {
   // Ownership: only the payment's merchant (or the configured admin) may read
   // the events. Non-owning callers receive the same 404 as an unknown id so the
   // endpoint cannot be used to probe which payment ids exist.
-  fastify.get<{ Params: { id: string } }>(
+  //
+  // Indexer availability: the client call is bounded by the indexer timeout and
+  // resolves to null on timeout/network/non-2xx. That surfaces as a structured
+  // 503 with Retry-After — never a fabricated empty trail — so callers can tell
+  // "no events" apart from "event index is down".
+  fastify.get<{
+    Params: { id: string };
+    Querystring: { page?: number; limit?: number; cursor?: string };
+  }>(
     "/api/payments/:id/events",
     {
       preValidation: [fastify.authenticate],
@@ -3702,19 +3732,23 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
       }
 
+      const { page, limit, cursor } = request.query;
       const events = await indexerClient.getPaymentEvents(
         payment.merchantId,
         request.headers,
+        { page, limit, cursor },
       );
       if (events === null) {
         // Do not return [] — that would claim the payment has no event trail
         // when the indexer is simply unreachable.
         return reply
           .code(503)
+          .header("Retry-After", "5")
           .send(
             createErrorResponse(
               ErrorCodes.GATEWAY_TIMEOUT,
               "Event index unavailable, please retry",
+              { service: "indexer", retryAfterSeconds: 5 },
             ),
           );
       }
