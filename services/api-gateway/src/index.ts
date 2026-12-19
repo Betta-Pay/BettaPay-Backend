@@ -999,6 +999,11 @@ export function buildApp(opts: AppOptions = {}) {
   fastify.addHook(
     "onRequest",
     async (request: FastifyRequest, reply: FastifyReply) => {
+      (request as FastifyRequest & { __startTime?: number }).__startTime =
+        Date.now();
+      const abortController = new AbortController();
+      (request as FastifyRequest & { __abortController?: AbortController })
+        .__abortController = abortController;
       const configured = GATEWAY_TIMEOUT_CONFIG.requestTimeoutMs;
       const requested = Number(request.headers[CLIENT_TIMEOUT_HEADER]);
       const limitMs =
@@ -1006,7 +1011,10 @@ export function buildApp(opts: AppOptions = {}) {
           ? requested
           : configured;
       const timer = setTimeout(() => {
-        if (reply.sent) return;
+        if (reply.sent || reply.raw.headersSent || reply.raw.writableEnded) {
+          return;
+        }
+        abortController.abort();
         request.log.warn(
           { method: request.method, url: request.url, limitMs },
           "Request timed out",

@@ -79,21 +79,32 @@ export function createDownstreamAbortSignal(
 ): { signal: AbortSignal; cleanup: () => void } {
   const deadlineMs = getDownstreamDeadlineMs(request, defaultTimeoutMs, maxTimeoutMs, minTimeoutMs);
   const controller = new AbortController();
+  const requestController = (request as FastifyRequest & {
+    __abortController?: AbortController;
+  }).__abortController;
+  const onTimeout = () => controller.abort();
+  requestController?.signal.addEventListener('abort', onTimeout, { once: true });
+
+  let timer: NodeJS.Timeout | undefined;
+  const cleanup = () => {
+    if (timer) clearTimeout(timer);
+    requestController?.signal.removeEventListener('abort', onTimeout);
+  };
 
   if (deadlineMs <= 0) {
     logger.warn({ targetUrl, deadlineMs }, 'Downstream call aborted due to timeout');
     controller.abort();
-    return { signal: controller.signal, cleanup: () => undefined };
+    return { signal: controller.signal, cleanup };
   }
 
-  const timer = setTimeout(() => {
+  timer = setTimeout(() => {
     logger.warn({ targetUrl, deadlineMs }, 'Downstream call aborted due to timeout');
     controller.abort();
   }, deadlineMs);
 
   return {
     signal: controller.signal,
-    cleanup: () => clearTimeout(timer),
+    cleanup,
   };
 }
 
