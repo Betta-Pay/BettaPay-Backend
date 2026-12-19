@@ -152,6 +152,7 @@ import {
 } from "./idempotency-key-cleanup-cron.js";
 import {
   createWebhookQueue,
+  createWebhookWorker,
   type WebhookJobData,
 } from "@bettapay/webhook-delivery";
 import { Queue } from "bullmq";
@@ -4934,6 +4935,7 @@ export async function warmupDownstreamServices(
 let mainApp: ReturnType<typeof Fastify> | null = null;
 let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
 let mainWebhookQueue: ReturnType<typeof createWebhookQueue> | null = null;
+let mainWebhookWorker: ReturnType<typeof createWebhookWorker> | null = null;
 let shuttingDown = false;
 
 export function setSharedPgPool(pool: pg.Pool | null): void {
@@ -4976,11 +4978,18 @@ export async function shutdown(signal: string, exitProcess: boolean = true) {
     stopAbandonedPaymentsCron();
     stopIdempotencyKeyCleanupCron();
 
-    // Close the webhook queue after crons stop, before Prisma disconnect
+    // Drain the webhook worker, then close the queue, before Prisma disconnect
+    if (mainWebhookWorker) {
+      await mainWebhookWorker.close().catch((err: unknown) => {
+        app?.log.warn({ err }, "Webhook worker close failed during shutdown (non-fatal)");
+      });
+      mainWebhookWorker = null;
+    }
     if (mainWebhookQueue) {
       await mainWebhookQueue.close().catch((err: unknown) => {
         app?.log.warn({ err }, "Webhook queue close failed during shutdown (non-fatal)");
       });
+      mainWebhookQueue = null;
     }
 
     if (app) {
@@ -5075,6 +5084,24 @@ const start = async () => {
         url: env.REDIS_URL,
       });
       mainWebhookQueue = webhookQueue;
+      const webhookWorker = createWebhookWorker(
+        "gateway-expired-webhooks",
+        {
+          url: env.REDIS_URL,
+          maxRetriesPerRequest: null,
+        },
+        {
+          logger: {
+            info: (obj: Record<string, unknown>, msg: string) =>
+              app.log.info(obj, msg),
+            warn: (obj: Record<string, unknown>, msg: string) =>
+              app.log.warn(obj, msg),
+            error: (obj: Record<string, unknown>, msg: string) =>
+              app.log.error(obj, msg),
+          },
+        },
+      );
+      mainWebhookWorker = webhookWorker;
       startAbandonedPaymentsCron(
         prisma,
         app.log,
