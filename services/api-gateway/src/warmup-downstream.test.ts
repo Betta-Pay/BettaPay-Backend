@@ -292,19 +292,21 @@ test('warmupDownstreamServices probes all configured downstream services includi
   // Must not throw even when settlement-engine throws
   await warmupDownstreamServices(mockEnv, mockLogger, mockFetch);
 
-  t.equal(capturedUrls.length, 3, 'all 3 services were probed');
+  t.equal(capturedUrls.length, 6, 'ping and capability probes for all 3 services');
   t.ok(capturedUrls.includes('http://settlement-engine:3001/api/health'), 'settlement-engine health URL was probed');
   t.ok(capturedUrls.includes('http://fx-engine:3002/api/health'), 'fx-engine health URL was probed');
   t.ok(capturedUrls.includes('http://indexer:3003/api/health'), 'indexer health URL was probed');
+  t.ok(capturedUrls.includes('http://fx-engine:3002/api/currencies'), 'fx-engine capability URL was probed');
+  t.ok(capturedUrls.includes('http://indexer:3003/api/events?limit=1'), 'indexer capability URL was probed');
 
-  t.equal(capturedTraceIds.length, 3, 'each probe carried an x-trace-id header');
+  t.equal(capturedTraceIds.length, 6, 'each probe carried an x-trace-id header');
   for (const tid of capturedTraceIds) {
     t.ok(/^[0-9a-f-]{36}$/.test(tid), 'trace-id is a valid UUID format');
   }
 
   t.equal(infoLogs.length, 2, 'two successful services logged info');
   t.equal(warnLogs.length, 1, 'failing settlement-engine warmup logged warn');
-  t.equal(warnLogs[0].obj.targetService, 'settlement-engine', 'warn log identifies settlement-engine failure');
+  t.equal(warnLogs[0].obj.name, 'settlement-engine', 'warn log identifies settlement-engine failure');
   t.match(warnLogs[0].msg, /Warmup failed/, 'warn log indicates warmup failure was non-fatal');
 
   t.end();

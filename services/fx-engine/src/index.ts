@@ -54,6 +54,7 @@ import {
   auditRouteAuthPolicy,
   installCrashHandlers,
 } from "@bettapay/validation";
+import { closeWorkerWithTimeout, trackActiveJob } from "@bettapay/worker-shutdown";
 import {
   createHistoryQuerySchema,
   createQuoteQuerySchema,
@@ -1101,7 +1102,8 @@ const redisConn = new URL(env.REDIS_URL);
 const bullMqConnection = {
   host: redisConn.hostname,
   port: parseInt(redisConn.port || "6379", 10),
-  maxRetriesPerRequest: 3,
+  maxRetriesPerRequest: null,
+  enableReadyCheck: false,
   retryStrategy: (times: number) => {
     const delay = Math.min(Math.pow(2, times) * 100, 5_000);
     fastify.log.warn(
@@ -1197,6 +1199,8 @@ const cleanupWorker = new Worker(
 cleanupWorker.on("error", (err) => {
   fastify.log.error({ err: err.message }, "Rate history cleanup worker error");
 });
+
+const getActiveCleanupJob = trackActiveJob(cleanupWorker);
 
 cleanupQueue.on("error", (err) => {
   fastify.log.error({ err: err.message }, "Rate history cleanup queue error");
@@ -2026,6 +2030,8 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
 let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
 
 let shuttingDown = false;
+let redisMemoryMonitorHandle: { stop: () => void } | null = null;
+let gaugeUpdateIntervalHandle: ReturnType<typeof setInterval> | null = null;
 
 async function shutdown(signal: string) {
   if (shuttingDown) return;
@@ -2051,14 +2057,25 @@ async function shutdown(signal: string) {
       clearInterval(fallbackWarningIntervalHandle);
       fallbackWarningIntervalHandle = null;
     }
-    // #753 — bound worker.close() with a 10s timeout race so a wedged
-    // connection cannot block the entire shutdown sequence.
-    await Promise.race([
-      cleanupWorker.close(),
-      new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
-    ]);
+    if (redisMemoryMonitorHandle !== null) {
+      redisMemoryMonitorHandle.stop();
+      redisMemoryMonitorHandle = null;
+    }
+    if (gaugeUpdateIntervalHandle !== null) {
+      clearInterval(gaugeUpdateIntervalHandle);
+      gaugeUpdateIntervalHandle = null;
+    }
+    // #753 — drain active jobs and bound worker.close() with a timeout so a
+    // wedged connection cannot block the entire shutdown sequence.
+    await closeWorkerWithTimeout(
+      cleanupWorker,
+      "fx-rate-history-cleanup",
+      fastify.log,
+      getActiveCleanupJob,
+    );
     await cleanupQueue.close();
     await fastify.close();
+    await redis.quit().catch(() => {});
     if (metricsServer !== null) {
       const server = metricsServer;
       metricsServer = null;
@@ -2167,7 +2184,7 @@ const start = async () => {
     startRefreshLoop();
 
     // #387 — Redis memory monitoring: update prom gauges every 30 s
-    startRedisMemoryMonitor(redis, fastify.log, {
+    redisMemoryMonitorHandle = startRedisMemoryMonitor(redis, fastify.log, {
       intervalMs: 30_000,
       warnThresholdRatio: 0.8,
     });
@@ -2187,7 +2204,8 @@ const start = async () => {
     );
 
     // Wire up gauge updates alongside the shared logger-based monitor
-    setInterval(async () => {
+    let lastEvictedKeys = 0;
+    gaugeUpdateIntervalHandle = setInterval(async () => {
       try {
         const [memInfo, statsInfo] = await Promise.all([
           redis.info("memory"),
@@ -2196,7 +2214,12 @@ const start = async () => {
         const usedMemMatch = memInfo.match(/^used_memory:(\d+)/m);
         const evictedMatch = statsInfo.match(/^evicted_keys:(\d+)/m);
         if (usedMemMatch) redisMemoryGauge.set(parseInt(usedMemMatch[1], 10));
-        if (evictedMatch) redisEvictedCounter.reset(); // counter only grows; set abs value via inc
+        if (evictedMatch) {
+          const evictedKeys = parseInt(evictedMatch[1], 10);
+          const delta = evictedKeys - lastEvictedKeys;
+          lastEvictedKeys = evictedKeys;
+          if (delta > 0) redisEvictedCounter.inc(delta);
+        }
       } catch {
         // non-fatal
       }

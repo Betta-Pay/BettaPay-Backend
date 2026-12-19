@@ -76,6 +76,7 @@ import {
   rateLimitIdentityOf,
   type RateLimitRequestLike,
 } from "./rate-limit-key.js";
+import { checkDownstreamReadiness } from "./downstream-readiness.js";
 import { createFxClient } from "./clients/fx-client.js";
 import {
   createIndexerClient,
@@ -4950,21 +4951,38 @@ fastify.get('/api/admin/auth/ip-score', {
 export interface DownstreamService {
   name: string;
   healthUrl: string;
+  capabilityUrl: string;
+  serviceToken?: string;
 }
 
 export function getDownstreamServices(env: Env): DownstreamService[] {
   return [
-    { name: "fx-engine", healthUrl: `${env.FX_ENGINE_URL}/api/health` },
-    { name: "indexer", healthUrl: `${env.INDEXER_URL}/api/health` },
-    { name: "settlement-engine", healthUrl: `${env.SETTLEMENT_ENGINE_URL}/api/health` },
+    {
+      name: "fx-engine",
+      healthUrl: `${env.FX_ENGINE_URL}/api/health`,
+      capabilityUrl: `${env.FX_ENGINE_URL}/api/currencies`,
+    },
+    {
+      name: "indexer",
+      healthUrl: `${env.INDEXER_URL}/api/health`,
+      capabilityUrl: `${env.INDEXER_URL}/api/events?limit=1`,
+      serviceToken: env.INTER_SERVICE_SECRET,
+    },
+    {
+      name: "settlement-engine",
+      healthUrl: `${env.SETTLEMENT_ENGINE_URL}/api/health`,
+      capabilityUrl: `${env.SETTLEMENT_ENGINE_URL}/api/settlements?limit=1`,
+      serviceToken: env.INTER_SERVICE_SECRET,
+    },
   ];
 }
 
 /**
  * Make best-effort warmup requests to downstream services so their caches,
  * connection pools, and health state are ready before the gateway accepts
- * traffic. Each call carries a unique x-trace-id so operators can correlate
- * startup events across services.
+ * traffic. Each probe carries a unique x-trace-id so operators can correlate
+ * startup events across services, and runs both the liveness ping and a
+ * work-bearing capability endpoint so schema/DB drift is visible at startup.
  *
  * Errors are logged but never thrown — a downstream that is still warming up
  * should not prevent the gateway from starting.
@@ -4976,35 +4994,13 @@ export async function warmupDownstreamServices(
 ): Promise<void> {
   const services = getDownstreamServices(env);
 
-  await Promise.allSettled(
-    services.map(async (svc) => {
-      const traceId = crypto.randomUUID();
-      const startTime = Date.now();
-
-      try {
-        const response = await fetchImpl(svc.healthUrl, {
-          headers: { "x-trace-id": traceId },
-          signal: AbortSignal.timeout(5_000),
-        });
-        const durationMs = Date.now() - startTime;
-        logger.info(
-          {
-            traceId,
-            targetService: svc.name,
-            statusCode: response.status,
-            durationMs,
-          },
-          "Warmup completed",
-        );
-      } catch (err) {
-        const durationMs = Date.now() - startTime;
-        logger.warn(
-          { traceId, targetService: svc.name, durationMs, err },
-          "Warmup failed — downstream may not be ready",
-        );
-      }
-    }),
-  );
+  await checkDownstreamReadiness(services, {
+    fetchImpl,
+    logger: {
+      info: (obj, msg) => logger.info(obj as object, msg),
+      warn: (obj, msg) => logger.warn(obj as object, msg),
+    },
+  });
 }
 
 // Graceful shutdown
