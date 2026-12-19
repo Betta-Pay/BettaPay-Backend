@@ -2163,6 +2163,7 @@ const start = async () => {
     );
 
     // Wire up gauge updates alongside the shared logger-based monitor
+    let lastEvictedKeys = 0;
     gaugeUpdateIntervalHandle = setInterval(async () => {
       try {
         const [memInfo, statsInfo] = await Promise.all([
@@ -2172,7 +2173,12 @@ const start = async () => {
         const usedMemMatch = memInfo.match(/^used_memory:(\d+)/m);
         const evictedMatch = statsInfo.match(/^evicted_keys:(\d+)/m);
         if (usedMemMatch) redisMemoryGauge.set(parseInt(usedMemMatch[1], 10));
-        if (evictedMatch) redisEvictedCounter.reset(); // counter only grows; set abs value via inc
+        if (evictedMatch) {
+          const evictedKeys = parseInt(evictedMatch[1], 10);
+          const delta = evictedKeys - lastEvictedKeys;
+          lastEvictedKeys = evictedKeys;
+          if (delta > 0) redisEvictedCounter.inc(delta);
+        }
       } catch {
         // non-fatal
       }
