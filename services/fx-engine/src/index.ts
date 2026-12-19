@@ -1985,6 +1985,9 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
 
 // ── Start ──────────────────────────────────────────────────────────────────
 
+// Assigned inside start() so importing this module does not bind the metrics port.
+let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
+
 let shuttingDown = false;
 
 async function shutdown(signal: string) {
@@ -2019,7 +2022,11 @@ async function shutdown(signal: string) {
     ]);
     await cleanupQueue.close();
     await fastify.close();
-    await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
+    if (metricsServer !== null) {
+      const server = metricsServer;
+      metricsServer = null;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
 
     clearTimeout(forceExit);
     process.exit(0);
@@ -2034,7 +2041,8 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
 
 // ── Prometheus metrics endpoint (#387) ────────────────────────────────────
-promClient.collectDefaultMetrics();
+// collectDefaultMetrics() and the metrics listener are started inside start()
+// so importing this module (e.g. from tests) does not bind the metrics port.
 
 const redisMemoryGauge = new promClient.Gauge({
   name: "redis_memory_usage_bytes",
@@ -2066,18 +2074,6 @@ const fxQuoteCacheMissesTotal = new promClient.Counter({
 export const fxQuoteCacheWriteFailuresTotal = new promClient.Counter({
   name: "fx_quote_cache_write_failures_total",
   help: "Total number of failures persisting FX quotes to Redis",
-});
-
-// Served on its own port (see startMetricsServer below), not on the
-// application port — keeps the scrape endpoint unauthenticated without
-// exposing it alongside application traffic.
-const metricsServer = startMetricsServer({
-  appPort: PORT,
-  metricsPort: env.METRICS_PORT,
-  contentType: promClient.register.contentType,
-  getMetrics: () => promClient.register.metrics(),
-  log: fastify.log,
-  scrapeToken: env.METRICS_SCRAPE_TOKEN,
 });
 
 const start = async () => {
@@ -2160,6 +2156,19 @@ const start = async () => {
         // non-fatal
       }
     }, 30_000);
+
+    // Served on its own port (see startMetricsServer), not on the
+    // application port — keeps the scrape endpoint unauthenticated without
+    // exposing it alongside application traffic.
+    promClient.collectDefaultMetrics();
+    metricsServer = startMetricsServer({
+      appPort: PORT,
+      metricsPort: env.METRICS_PORT,
+      contentType: promClient.register.contentType,
+      getMetrics: () => promClient.register.metrics(),
+      log: fastify.log,
+      scrapeToken: env.METRICS_SCRAPE_TOKEN,
+    });
 
     await fastify.listen({ port: PORT, host: "0.0.0.0" });
   } catch (err) {
