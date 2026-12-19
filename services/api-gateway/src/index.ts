@@ -76,6 +76,7 @@ import {
   rateLimitIdentityOf,
   type RateLimitRequestLike,
 } from "./rate-limit-key.js";
+import { checkDownstreamReadiness } from "./downstream-readiness.js";
 import { createFxClient } from "./clients/fx-client.js";
 import {
   createIndexerClient,
@@ -152,6 +153,7 @@ import {
 } from "./idempotency-key-cleanup-cron.js";
 import {
   createWebhookQueue,
+  createWebhookWorker,
   type WebhookJobData,
 } from "@bettapay/webhook-delivery";
 import { Queue } from "bullmq";
@@ -176,6 +178,9 @@ declare module "fastify" {
 // interface is generic, and merging a non-generic declaration into it is an
 // error.
 type AuthFailureMarkedRequest = FastifyRequest & { authFailed?: boolean };
+type ConcurrencyAcquiredRequest = FastifyRequest & {
+  __concurrencyAcquired?: boolean;
+};
 
 // #913 — payments listing bounds, named here so the route and its OpenAPI
 // schema cannot drift from the validation schema in @bettapay/validation.
@@ -914,6 +919,10 @@ export async function buildApp(opts: AppOptions = {}) {
     },
   });
 
+  // #386 — exponential backoff retry strategy
+  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
+  sharedRedis = redis;
+
   registerRequestId(fastify);
   registerErrorHandler(fastify);
   registerTracing(fastify);
@@ -1013,6 +1022,11 @@ export async function buildApp(opts: AppOptions = {}) {
   fastify.addHook(
     "onRequest",
     async (request: FastifyRequest, reply: FastifyReply) => {
+      (request as FastifyRequest & { __startTime?: number }).__startTime =
+        Date.now();
+      const abortController = new AbortController();
+      (request as FastifyRequest & { __abortController?: AbortController })
+        .__abortController = abortController;
       const configured = GATEWAY_TIMEOUT_CONFIG.requestTimeoutMs;
       const requested = Number(request.headers[CLIENT_TIMEOUT_HEADER]);
       const limitMs =
@@ -1020,7 +1034,10 @@ export async function buildApp(opts: AppOptions = {}) {
           ? requested
           : configured;
       const timer = setTimeout(() => {
-        if (reply.sent) return;
+        if (reply.sent || reply.raw.headersSent || reply.raw.writableEnded) {
+          return;
+        }
+        abortController.abort();
         request.log.warn(
           { method: request.method, url: request.url, limitMs },
           "Request timed out",
@@ -1525,6 +1542,7 @@ export async function buildApp(opts: AppOptions = {}) {
               ),
             );
         }
+        (request as ConcurrencyAcquiredRequest).__concurrencyAcquired = true;
       } catch (err) {
         request.log.error(
           { err, merchantId },
@@ -1537,6 +1555,10 @@ export async function buildApp(opts: AppOptions = {}) {
   fastify.addHook(
     "onResponse",
     async (request: FastifyRequest) => {
+      const marked = request as ConcurrencyAcquiredRequest;
+      if (!marked.__concurrencyAcquired) return;
+      marked.__concurrencyAcquired = false;
+
       const merchantId = (request.user as any)?.merchantId;
       if (!merchantId) return;
 
@@ -1574,7 +1596,7 @@ export async function buildApp(opts: AppOptions = {}) {
   // Zod validation runs inside route handlers after this global preHandler, so
   // schemas receive trimmed, control-character-free, NFC-normalized strings.
 
-  auditRouteAuthPolicy(fastify);
+  auditRouteAuthPolicy(fastify, { mode: "enforce" });
 
   // Persist authentication rejections to the audit log (#665). Auth probing was
   // log-only, so security review had no queryable rejection history; this adds
@@ -1623,7 +1645,12 @@ export async function buildApp(opts: AppOptions = {}) {
 
   const domainEvents =
     opts.domainEventsQueue ??
-    new Queue("domain-events", { connection: redis });
+    new Queue("domain-events", {
+      connection: {
+        url: env.REDIS_URL,
+        maxRetriesPerRequest: null,
+      },
+    });
 
   if (typeof (domainEvents as any)?.on === "function") {
     (domainEvents as any).on("error", (err: unknown) => {
@@ -2574,7 +2601,20 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
-  const WebhookTestParams = z.object({ id: z.string().uuid() });
+  // #1193 — subscription ids are UUIDs from the indexer, but subscriptions
+  // created before that migration carry legacy "wh_"-prefixed 32-hex ids.
+  // Accept both so POST /api/webhooks/:id/test works for every subscription.
+  const WEBHOOK_SUBSCRIPTION_ID_PATTERN =
+    /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|wh_[0-9a-fA-F]{32})$/;
+
+  const WebhookTestParams = z.object({
+    id: z
+      .string()
+      .regex(
+        WEBHOOK_SUBSCRIPTION_ID_PATTERN,
+        "Invalid webhook id: must be a UUID or a legacy wh_<id>",
+      ),
+  });
 
   fastify.post<{ Params: { id: string } }>(
     "/api/webhooks/:id/test",
@@ -2585,7 +2625,10 @@ fastify.get('/api/admin/auth/ip-score', {
           type: "object",
           required: ["id"],
           properties: {
-            id: { type: "string", format: "uuid" },
+            id: {
+              type: "string",
+              pattern: WEBHOOK_SUBSCRIPTION_ID_PATTERN.source,
+            },
           },
         },
       },
@@ -2598,7 +2641,7 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(
             createErrorResponse(
               ErrorCodes.VALIDATION_ERROR,
-              "Invalid webhook id: must be a valid UUID",
+              "Invalid webhook id: must be a UUID or a legacy wh_<id>",
             ),
           );
       }
@@ -3565,8 +3608,15 @@ fastify.get('/api/admin/auth/ip-score', {
       }
       const query = PaymentListQuery.parse(request.query);
       const { status, from, to, limit, page, includeEvents, includeDeleted } = query;
-      const eventPage = parseInt((request.query as any)?.eventPage ?? "1", 10) || 1;
-      const eventLimit = parseInt((request.query as any)?.eventLimit ?? "10", 10) || 10;
+      // #1195 — validate event pagination and forward it to the indexer so the
+      // requested window is paged server-side rather than sliced from whatever
+      // the indexer happens to return first.
+      const { eventPage, eventLimit } = z
+        .object({
+          eventPage: z.coerce.number().int().min(1).default(1),
+          eventLimit: z.coerce.number().int().min(1).max(100).default(10),
+        })
+        .parse(request.query);
       const requestedMerchantId = (request.query as { merchantId?: string })
         .merchantId;
 
@@ -3632,6 +3682,7 @@ fastify.get('/api/admin/auth/ip-score', {
             const events = await indexerClient.getPaymentEvents(
               merchantId,
               request.headers,
+              { page: eventPage, limit: eventLimit },
             );
             return [merchantId, events] as const;
           }),
@@ -3643,10 +3694,13 @@ fastify.get('/api/admin/auth/ip-score', {
         if (!allEvents || allEvents.length === 0) {
           return { ...payment, events: null };
         }
-        // Apply event pagination: slice events based on eventPage and eventLimit
-        const startIdx = (eventPage - 1) * eventLimit;
-        const endIdx = startIdx + eventLimit;
-        const paginatedEvents = allEvents.slice(startIdx, endIdx);
+        // The indexer pages with the forwarded eventPage/eventLimit, so the
+        // returned events already are the requested window. Slice only when a
+        // response arrives unpaged (larger than one requested page).
+        const paginatedEvents =
+          allEvents.length > eventLimit
+            ? allEvents.slice((eventPage - 1) * eventLimit, eventPage * eventLimit)
+            : allEvents;
         return {
           ...payment,
           events: paginatedEvents,
@@ -3668,28 +3722,32 @@ fastify.get('/api/admin/auth/ip-score', {
   fastify.get<{
     Params: { id: string };
     Querystring: { includeEvents?: string };
-  }>("/api/payments/:id", async (request, reply) => {
-    const { id } = request.params;
-    const payment = await prisma.payment.findUnique({ where: { id } });
-    if (!payment)
-      return reply
-        .code(404)
-        .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
+  }>(
+    "/api/payments/:id",
+    { preValidation: [fastify.authenticate] },
+    async (request, reply) => {
+      const { id } = request.params;
+      const payment = await prisma.payment.findUnique({ where: { id } });
+      if (!payment)
+        return reply
+          .code(404)
+          .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
 
-    // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
-    // enrichment source only: if it is unavailable, `events` is null and the
-    // payment is still returned so the endpoint never fails on indexer issues.
-    if (request.query.includeEvents === "true") {
-      // Forward tracing headers so the indexer call is part of the same trace (#118).
-      const events = await indexerClient.getPaymentEvents(
-        payment.merchantId,
-        request.headers,
-      );
-      return { data: { ...payment, events } };
-    }
+      // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
+      // enrichment source only: if it is unavailable, `events` is null and the
+      // payment is still returned so the endpoint never fails on indexer issues.
+      if (request.query.includeEvents === "true") {
+        // Forward tracing headers so the indexer call is part of the same trace (#118).
+        const events = await indexerClient.getPaymentEvents(
+          payment.merchantId,
+          request.headers,
+        );
+        return { data: { ...payment, events } };
+      }
 
-    return { data: payment };
-  });
+      return { data: payment };
+    },
+  );
 
   // GET /api/payments/:id/events — ordered on-chain event trail for one payment.
   //
@@ -4629,10 +4687,17 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
-  async function proxyFxUpstream(
+  async function proxyDownstream(
     request: FastifyRequest,
     reply: FastifyReply,
     path: string,
+    baseUrl: string,
+    options: {
+      headers?: Record<string, string>;
+      body?: unknown;
+      /** Maps a successful JSON response before it is relayed to the caller. */
+      transform?: (payload: unknown) => unknown;
+    } = {},
   ) {
     if (path.startsWith('//') || path.includes('://')) {
       return reply
@@ -4645,17 +4710,40 @@ fastify.get('/api/admin/auth/ip-score', {
         );
     }
 
-    const targetUrl = new URL(path, env.FX_ENGINE_URL).toString();
+    let targetUrl: string;
+    try {
+      targetUrl = new URL(path, baseUrl).toString();
+      validateUpstreamUrl(targetUrl);
+    } catch (err) {
+      if (err instanceof SsrfRejectedError) {
+        request.log.warn({ path, err: err.message }, "SSRF attempt rejected");
+        return reply
+          .code(403)
+          .send(
+            createErrorResponse(
+              ErrorCodes.FORBIDDEN,
+              "Request to internal host is not allowed",
+            ),
+          );
+      }
+      throw err;
+    }
+
+    const init: RequestInit = {
+      method: request.method,
+      headers: options.headers ?? {},
+    };
+    if (options.body !== undefined) {
+      init.body = JSON.stringify(options.body);
+      (init.headers as Record<string, string>)["content-type"] =
+        "application/json";
+    }
 
     try {
       const response = await fetchUpstream(
         request,
         targetUrl,
-        {
-          headers: {
-            'x-service-token': env.INTER_SERVICE_SECRET,
-          },
-        },
+        init,
         request.log,
         undefined,
         undefined,
@@ -4665,6 +4753,18 @@ fastify.get('/api/admin/auth/ip-score', {
       const body = await response.text();
       const contentType =
         response.headers.get("content-type") ?? "application/json";
+      if (options.transform && response.ok) {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(body);
+        } catch {
+          return reply.code(response.status).type(contentType).send(body);
+        }
+        return reply
+          .code(response.status)
+          .type(contentType)
+          .send(options.transform(payload));
+      }
       return reply.code(response.status).type(contentType).send(body);
     } catch (err) {
       if (err instanceof UpstreamTimeoutError) {
@@ -4676,6 +4776,14 @@ fastify.get('/api/admin/auth/ip-score', {
       }
       throw err;
     }
+  }
+
+  async function proxyFxUpstream(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    path: string,
+  ) {
+    return proxyDownstream(request, reply, path, env.FX_ENGINE_URL);
   }
 
   fastify.get("/api/rates", async (request, reply) => {
@@ -4761,10 +4869,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the new asset is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return reply.code(201).send({ data: asset });
       } catch (error: any) {
@@ -4830,10 +4935,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the update is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return { data: asset };
       } catch (error: any) {
@@ -4888,10 +4990,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the deletion is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return reply.code(204).send();
       } catch (error: any) {
@@ -4938,6 +5037,135 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
+  // ============================================================================
+  // DOWNSTREAM PROXY ROUTES (#1192)
+  // ============================================================================
+
+  // Authenticated gateway access to the fx-engine and indexer flows that were
+  // previously only reachable by calling those services directly.
+
+  // GET /api/rates/history — historical FX rate lookup
+  fastify.get(
+    "/api/rates/history",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const query = new URLSearchParams(
+        request.query as Record<string, string>,
+      ).toString();
+      const path = query ? `/api/rates/history?${query}` : "/api/rates/history";
+      return proxyDownstream(request, reply, path, env.FX_ENGINE_URL);
+    },
+  );
+
+  // POST /api/quote/verify — verify a cached FX quote before using it
+  fastify.post(
+    "/api/quote/verify",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) =>
+      proxyDownstream(request, reply, "/api/quote/verify", env.FX_ENGINE_URL, {
+        body: request.body,
+      }),
+  );
+
+  const indexerAuthHeaders: Record<string, string> = env.INTER_SERVICE_SECRET
+    ? { "x-service-token": env.INTER_SERVICE_SECRET }
+    : {};
+
+  // GET /api/events — list indexed on-chain events
+  fastify.get(
+    "/api/events",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const query = new URLSearchParams(
+        request.query as Record<string, string>,
+      ).toString();
+      const path = query ? `/api/events?${query}` : "/api/events";
+      return proxyDownstream(request, reply, path, env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+      });
+    },
+  );
+
+  // GET /api/webhooks — list the caller's webhook subscriptions
+  fastify.get(
+    "/api/webhooks",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      return proxyDownstream(request, reply, "/api/webhooks", env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+        // The indexer lists every subscription; expose only the caller's own.
+        transform: (body) =>
+          Array.isArray(body)
+            ? body.filter(
+                (sub: { merchantId?: string | null }) =>
+                  sub?.merchantId === payload.merchantId,
+              )
+            : body,
+      });
+    },
+  );
+
+  // POST /api/webhooks — register a webhook subscription for the caller
+  fastify.post(
+    "/api/webhooks",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      return proxyDownstream(request, reply, "/api/webhooks", env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+        // A subscription always belongs to the authenticated merchant.
+        body: { ...body, merchantId: payload.merchantId },
+      });
+    },
+  );
+
+  // DELETE /api/webhooks/:id — unsubscribe a webhook
+  fastify.delete<{ Params: { id: string } }>(
+    "/api/webhooks/:id",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      const { id } = request.params;
+      if (!WEBHOOK_SUBSCRIPTION_ID_PATTERN.test(id)) {
+        return reply
+          .code(400)
+          .send(
+            createErrorResponse(
+              ErrorCodes.VALIDATION_ERROR,
+              "Invalid webhook id: must be a UUID or a legacy wh_<id>",
+            ),
+          );
+      }
+      return proxyDownstream(
+        request,
+        reply,
+        `/api/webhooks/${encodeURIComponent(id)}`,
+        env.INDEXER_URL,
+        {
+          // The indexer enforces ownership from the caller's merchant identity.
+          headers: {
+            ...indexerAuthHeaders,
+            "x-merchant-id": payload.merchantId ?? "",
+          },
+        },
+      );
+    },
+  );
+
   return fastify;
 }
 
@@ -4946,21 +5174,38 @@ fastify.get('/api/admin/auth/ip-score', {
 export interface DownstreamService {
   name: string;
   healthUrl: string;
+  capabilityUrl: string;
+  serviceToken?: string;
 }
 
 export function getDownstreamServices(env: Env): DownstreamService[] {
   return [
-    { name: "fx-engine", healthUrl: `${env.FX_ENGINE_URL}/api/health` },
-    { name: "indexer", healthUrl: `${env.INDEXER_URL}/api/health` },
-    { name: "settlement-engine", healthUrl: `${env.SETTLEMENT_ENGINE_URL}/api/health` },
+    {
+      name: "fx-engine",
+      healthUrl: `${env.FX_ENGINE_URL}/api/health`,
+      capabilityUrl: `${env.FX_ENGINE_URL}/api/currencies`,
+    },
+    {
+      name: "indexer",
+      healthUrl: `${env.INDEXER_URL}/api/health`,
+      capabilityUrl: `${env.INDEXER_URL}/api/events?limit=1`,
+      serviceToken: env.INTER_SERVICE_SECRET,
+    },
+    {
+      name: "settlement-engine",
+      healthUrl: `${env.SETTLEMENT_ENGINE_URL}/api/health`,
+      capabilityUrl: `${env.SETTLEMENT_ENGINE_URL}/api/settlements?limit=1`,
+      serviceToken: env.INTER_SERVICE_SECRET,
+    },
   ];
 }
 
 /**
  * Make best-effort warmup requests to downstream services so their caches,
  * connection pools, and health state are ready before the gateway accepts
- * traffic. Each call carries a unique x-trace-id so operators can correlate
- * startup events across services.
+ * traffic. Each probe carries a unique x-trace-id so operators can correlate
+ * startup events across services, and runs both the liveness ping and a
+ * work-bearing capability endpoint so schema/DB drift is visible at startup.
  *
  * Errors are logged but never thrown — a downstream that is still warming up
  * should not prevent the gateway from starting.
@@ -4972,41 +5217,21 @@ export async function warmupDownstreamServices(
 ): Promise<void> {
   const services = getDownstreamServices(env);
 
-  await Promise.allSettled(
-    services.map(async (svc) => {
-      const traceId = crypto.randomUUID();
-      const startTime = Date.now();
-
-      try {
-        const response = await fetchImpl(svc.healthUrl, {
-          headers: { "x-trace-id": traceId },
-          signal: AbortSignal.timeout(5_000),
-        });
-        const durationMs = Date.now() - startTime;
-        logger.info(
-          {
-            traceId,
-            targetService: svc.name,
-            statusCode: response.status,
-            durationMs,
-          },
-          "Warmup completed",
-        );
-      } catch (err) {
-        const durationMs = Date.now() - startTime;
-        logger.warn(
-          { traceId, targetService: svc.name, durationMs, err },
-          "Warmup failed — downstream may not be ready",
-        );
-      }
-    }),
-  );
+  await checkDownstreamReadiness(services, {
+    fetchImpl,
+    logger: {
+      info: (obj, msg) => logger.info(obj as object, msg),
+      warn: (obj, msg) => logger.warn(obj as object, msg),
+    },
+  });
 }
 
 // Graceful shutdown
 let mainApp: ReturnType<typeof Fastify> | null = null;
 let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
 let mainWebhookQueue: ReturnType<typeof createWebhookQueue> | null = null;
+let redisMemoryMonitor: ReturnType<typeof startRedisMemoryMonitor> | null = null;
+let mainWebhookWorker: ReturnType<typeof createWebhookWorker> | null = null;
 let shuttingDown = false;
 
 export function setSharedPgPool(pool: pg.Pool | null): void {
@@ -5049,11 +5274,26 @@ export async function shutdown(signal: string, exitProcess: boolean = true) {
     stopAbandonedPaymentsCron();
     stopIdempotencyKeyCleanupCron();
 
+    // Stop the Redis memory monitor (#1205) so no timer outlives shutdown
+    if (redisMemoryMonitor) {
+      redisMemoryMonitor.stop();
+      redisMemoryMonitor = null;
+    }
+
+    // Drain the webhook worker, then close the queue, before Prisma disconnect
+    if (mainWebhookWorker) {
+      await mainWebhookWorker.close().catch((err: unknown) => {
+        app?.log.warn({ err }, "Webhook worker close failed during shutdown (non-fatal)");
+      });
+      mainWebhookWorker = null;
+    }
+
     // Close the webhook queue after crons stop, before Prisma disconnect
     if (mainWebhookQueue) {
       await mainWebhookQueue.close().catch((err: unknown) => {
         app?.log.warn({ err }, "Webhook queue close failed during shutdown (non-fatal)");
       });
+      mainWebhookQueue = null;
     }
 
     if (app) {
@@ -5141,13 +5381,31 @@ const start = async () => {
     await warmupDownstreamServices(env, app.log);
 
     // #387 — Redis memory monitoring
-    startRedisMemoryMonitor(redis, app.log);
+    redisMemoryMonitor = startRedisMemoryMonitor(redis, app.log);
 
     if (process.env.NODE_ENV !== "test") {
       const webhookQueue = createWebhookQueue("gateway-expired-webhooks", {
         url: env.REDIS_URL,
       });
       mainWebhookQueue = webhookQueue;
+      const webhookWorker = createWebhookWorker(
+        "gateway-expired-webhooks",
+        {
+          url: env.REDIS_URL,
+          maxRetriesPerRequest: null,
+        },
+        {
+          logger: {
+            info: (obj: Record<string, unknown>, msg: string) =>
+              app.log.info(obj, msg),
+            warn: (obj: Record<string, unknown>, msg: string) =>
+              app.log.warn(obj, msg),
+            error: (obj: Record<string, unknown>, msg: string) =>
+              app.log.error(obj, msg),
+          },
+        },
+      );
+      mainWebhookWorker = webhookWorker;
       startAbandonedPaymentsCron(
         prisma,
         app.log,

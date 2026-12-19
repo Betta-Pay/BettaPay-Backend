@@ -9,6 +9,7 @@ import type { PrismaClient } from '@prisma/client';
 import type { FastifyLoggerInstance } from 'fastify';
 import type { Queue } from 'bullmq';
 import type { WebhookJobData } from '@bettapay/webhook-delivery';
+import { decryptField } from '@bettapay/validation';
 
 let cronInterval: NodeJS.Timeout | null = null;
 const CRON_BATCH = 200;
@@ -137,15 +138,41 @@ export async function autoExpireAbandonedPayments(
         const webhookJobs: Array<{ name: string; data: WebhookJobData }> = [];
         for (const payment of stalePayments) {
           try {
-            const settings = payment.merchant?.settings as { webhookUrl?: string } | null | undefined;
+            const settings = payment.merchant?.settings as {
+              webhookUrl?: string;
+              signingSecret?: string;
+              webhookSecret?: string;
+              webhookHeaders?: Record<string, string>;
+            } | null | undefined;
             const webhookUrl = settings?.webhookUrl;
             if (!webhookUrl) continue;
+
+            // Resolve and decrypt the merchant's webhook signing secret so the
+            // delivery worker can emit a verifiable X-BettaPay-Signature (#1204).
+            // Mirrors resolveSettlementSigningSecret in settlement-engine: a
+            // subscription-level secret takes precedence, falling back to the
+            // merchant settings field names used before WebhookSubscription.
+            const rawSecret =
+              (typeof settings?.signingSecret === 'string' ? settings.signingSecret : undefined) ??
+              (typeof settings?.webhookSecret === 'string' ? settings.webhookSecret : undefined);
+            const signingSecret =
+              typeof rawSecret === 'string' && rawSecret.length > 0
+                ? decryptField(rawSecret)
+                : undefined;
+
+            // Per-merchant custom headers (idempotency keys, auth tokens, etc.)
+            const headers =
+              settings?.webhookHeaders && typeof settings.webhookHeaders === 'object'
+                ? (settings.webhookHeaders as Record<string, string>)
+                : undefined;
 
             webhookJobs.push({
               name: 'deliver',
               data: {
                 url: webhookUrl,
                 traceId,
+                signingSecret,
+                headers,
                 event: {
                   type: 'payment.expired',
                   paymentId: payment.id,
@@ -212,6 +239,8 @@ export function startAbandonedPaymentsCron(
 
   const runJob = () => autoExpireAbandonedPayments(prisma, logger, validHours, webhookQueue, redis).catch(err => logger.error({ err }, 'Abandoned payments cron job failed unexpectedly.'));
   cronInterval = setInterval(runJob, intervalMs);
+  // Don't hold the event loop open just for the sweep timer (#1205).
+  cronInterval.unref();
 }
 
 export function stopAbandonedPaymentsCron() {

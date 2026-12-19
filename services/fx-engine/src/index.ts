@@ -54,6 +54,7 @@ import {
   auditRouteAuthPolicy,
   installCrashHandlers,
 } from "@bettapay/validation";
+import { closeWorkerWithTimeout, trackActiveJob } from "@bettapay/worker-shutdown";
 import {
   createHistoryQuerySchema,
   createQuoteQuerySchema,
@@ -280,12 +281,12 @@ let redis!: Redis;
 const SNAPSHOT_KEY = "fx:rate_snapshots";
 const SNAPSHOT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
-async function storeRateSnapshot(rates: Record<string, number>): Promise<void> {
+async function storeRateSnapshot(rates: Record<string, number>, batchId?: string): Promise<void> {
   const now = Date.now();
   const cutoff = now - SNAPSHOT_RETENTION_MS;
   await redis
     .pipeline()
-    .zadd(SNAPSHOT_KEY, now, JSON.stringify({ ts: now, rates }))
+    .zadd(SNAPSHOT_KEY, now, JSON.stringify({ ts: now, rates, batchId }))
     .zremrangebyscore(SNAPSHOT_KEY, "-inf", cutoff)
     .exec();
 }
@@ -301,7 +302,7 @@ function updateBaseRates(updated: Record<string, number>, batchId: string, newly
   }
   cache.cachedAt = now;
   computedRateCache.clear();
-  storeRateSnapshot({ ...cache.rates }).catch(() => {}); // Redis errors are non-fatal
+  storeRateSnapshot({ ...cache.rates }, batchId).catch(() => {}); // Redis errors are non-fatal
 }
 
 // ── SSRF prevention (issue #1047) ──────────────────────────────────────────
@@ -376,6 +377,36 @@ let lastSuccessfulFetch: number | null = null;
 let lastOverrideAt: number | null = null;
 let fallbackStartTime: number | null = null;
 const FX_FALLBACK_STATE_KEY = "fx:fallback_state";
+const RATE_OVERRIDE_KEY = "fx:rate_override";
+
+/**
+ * Valid admin rate overrides currently persisted in Redis (if any).
+ * Redis TTL clears expired overrides automatically.
+ */
+async function readRateOverrides(): Promise<Record<string, number>> {
+  try {
+    const raw = await redis.get(RATE_OVERRIDE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as { rates?: Record<string, unknown> };
+    const overrides: Record<string, number> = {};
+    for (const [currency, rate] of Object.entries(parsed.rates ?? {})) {
+      if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) continue;
+      if (!SUPPORTED_CURRENCIES.includes(currency)) continue;
+      overrides[currency] = rate;
+    }
+    return overrides;
+  } catch {
+    return {};
+  }
+}
+
+/** Overlay persisted admin overrides so they survive refreshes on every replica. */
+async function applyPersistedOverrides(rates: Record<string, number>): Promise<void> {
+  const overrides = await readRateOverrides();
+  for (const [currency, rate] of Object.entries(overrides)) {
+    rates[currency] = rate;
+  }
+}
 
 async function persistFallbackState(): Promise<void> {
   try {
@@ -690,7 +721,11 @@ async function refreshTick(): Promise<void> {
         1,
       );
       if (redisMembers.length) {
-        const snapshot = JSON.parse(redisMembers[0]) as { ts: number; rates: Record<string, number> };
+        const snapshot = JSON.parse(redisMembers[0]) as {
+          ts: number;
+          rates: Record<string, number>;
+          batchId?: string;
+        };
         if (snapshot.ts > cache.cachedAt) {
           fastify.log.info(
             { snapshotTs: snapshot.ts, localCachedAt: cache.cachedAt },
@@ -704,8 +739,10 @@ async function refreshTick(): Promise<void> {
             validatedRates[currency] = rate;
           }
           if (Object.keys(validatedRates).length > 0) {
-            updateBaseRates(validatedRates, randomUUID());
-            computedRateCache.clear();
+            await applyPersistedOverrides(validatedRates);
+            // Keep the snapshot's batchId so cross-rates from this sync do not
+            // look like mixed fetch cycles. updateBaseRates clears computedRateCache.
+            updateBaseRates(validatedRates, snapshot.batchId ?? randomUUID());
           }
           return;
         }
@@ -752,6 +789,7 @@ async function refreshTick(): Promise<void> {
               "Rate deviation guard rejected rates; old rates preserved",
             );
           }
+          await applyPersistedOverrides(merged);
           updateBaseRates(merged, batchId, newlyFetched);
           recordCircuitBreakerSuccess(fastify.log);
           fastify.log.info(
@@ -813,6 +851,7 @@ async function refreshTick(): Promise<void> {
           "Rate deviation guard rejected rates (stampede fallback); old rates preserved",
         );
       }
+      await applyPersistedOverrides(merged);
       updateBaseRates(merged, batchId, newlyFetched);
       recordCircuitBreakerSuccess(fastify.log);
     } else {
@@ -854,6 +893,7 @@ async function warmupCacheFromRedis(): Promise<void> {
     const snapshot = JSON.parse(members[0]) as {
       ts: number;
       rates: Record<string, number>;
+      batchId?: string;
     };
     const validatedRates: Record<string, number> = {};
 
@@ -919,8 +959,9 @@ async function warmupCacheFromRedis(): Promise<void> {
     // overwriting it with Date.now() (issue #1045).
     const snapshotCachedAt = snapshot.ts;
     cache.rates = validatedRates;
+    const warmupBatchId = snapshot.batchId ?? randomUUID();
     cache.batchIds = Object.fromEntries(
-      Object.keys(validatedRates).map((c) => [c, randomUUID()]),
+      Object.keys(validatedRates).map((c) => [c, warmupBatchId]),
     );
     // Keep existing rateCachedAt entries for validated currencies; unset others
     for (const [currency, rate] of Object.entries(validatedRates)) {
@@ -1061,7 +1102,8 @@ const redisConn = new URL(env.REDIS_URL);
 const bullMqConnection = {
   host: redisConn.hostname,
   port: parseInt(redisConn.port || "6379", 10),
-  maxRetriesPerRequest: 3,
+  maxRetriesPerRequest: null,
+  enableReadyCheck: false,
   retryStrategy: (times: number) => {
     const delay = Math.min(Math.pow(2, times) * 100, 5_000);
     fastify.log.warn(
@@ -1157,6 +1199,8 @@ const cleanupWorker = new Worker(
 cleanupWorker.on("error", (err) => {
   fastify.log.error({ err: err.message }, "Rate history cleanup worker error");
 });
+
+const getActiveCleanupJob = trackActiveJob(cleanupWorker);
 
 cleanupQueue.on("error", (err) => {
   fastify.log.error({ err: err.message }, "Rate history cleanup queue error");
@@ -1487,7 +1531,7 @@ fastify.post<{ Body: unknown }>(
 
     // Store the override in Redis so all fx-engine replicas observe it
     await redis.set(
-      "fx:rate_override",
+      RATE_OVERRIDE_KEY,
       JSON.stringify({ rates: body.rates, overriddenAt: lastOverrideAt }),
       "PX",
       24 * 60 * 60 * 1000, // 24h TTL
@@ -1677,6 +1721,7 @@ fastify.get(
         result: quote.result,
         rate: quote.rate,
         slippageBps: quote.slippageBps,
+        issuedAt: quote.createdAt,
         expiresAt: quote.expiresAt,
         rateBatchId: quote.rateBatchId,
         unroundedRate: resolved.rate,
@@ -1923,14 +1968,10 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
     const stored = JSON.parse(raw) as StoredQuote;
     const now = Date.now();
 
-    // Quote age validation
-    const createdAt = stored.expiresAt - QUOTE_TTL_MS;
-    const quoteAge = now - createdAt;
-    if (quoteAge < env.QUOTE_MIN_AGE_MS) {
-      return reply
-        .code(400)
-        .send(createErrorResponse(ErrorCodes.QUOTE_TOO_YOUNG, "Quote too young"));
-    }
+    // Quote age validation — prefer the persisted issuedAt so a quote can be
+    // verified immediately after it is created (no artificial minimum age).
+    const issuedAt = stored.issuedAt ?? stored.expiresAt - QUOTE_TTL_MS;
+    const quoteAge = now - issuedAt;
     if (quoteAge > env.QUOTE_MAX_LIFETIME_MS) {
       return reply
         .code(400)
@@ -1985,7 +2026,12 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
 
 // ── Start ──────────────────────────────────────────────────────────────────
 
+// Assigned inside start() so importing this module does not bind the metrics port.
+let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
+
 let shuttingDown = false;
+let redisMemoryMonitorHandle: { stop: () => void } | null = null;
+let gaugeUpdateIntervalHandle: ReturnType<typeof setInterval> | null = null;
 
 async function shutdown(signal: string) {
   if (shuttingDown) return;
@@ -2011,15 +2057,30 @@ async function shutdown(signal: string) {
       clearInterval(fallbackWarningIntervalHandle);
       fallbackWarningIntervalHandle = null;
     }
-    // #753 — bound worker.close() with a 10s timeout race so a wedged
-    // connection cannot block the entire shutdown sequence.
-    await Promise.race([
-      cleanupWorker.close(),
-      new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
-    ]);
+    if (redisMemoryMonitorHandle !== null) {
+      redisMemoryMonitorHandle.stop();
+      redisMemoryMonitorHandle = null;
+    }
+    if (gaugeUpdateIntervalHandle !== null) {
+      clearInterval(gaugeUpdateIntervalHandle);
+      gaugeUpdateIntervalHandle = null;
+    }
+    // #753 — drain active jobs and bound worker.close() with a timeout so a
+    // wedged connection cannot block the entire shutdown sequence.
+    await closeWorkerWithTimeout(
+      cleanupWorker,
+      "fx-rate-history-cleanup",
+      fastify.log,
+      getActiveCleanupJob,
+    );
     await cleanupQueue.close();
     await fastify.close();
-    await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
+    await redis.quit().catch(() => {});
+    if (metricsServer !== null) {
+      const server = metricsServer;
+      metricsServer = null;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
 
     clearTimeout(forceExit);
     process.exit(0);
@@ -2034,7 +2095,8 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
 
 // ── Prometheus metrics endpoint (#387) ────────────────────────────────────
-promClient.collectDefaultMetrics();
+// collectDefaultMetrics() and the metrics listener are started inside start()
+// so importing this module (e.g. from tests) does not bind the metrics port.
 
 const redisMemoryGauge = new promClient.Gauge({
   name: "redis_memory_usage_bytes",
@@ -2068,18 +2130,6 @@ export const fxQuoteCacheWriteFailuresTotal = new promClient.Counter({
   help: "Total number of failures persisting FX quotes to Redis",
 });
 
-// Served on its own port (see startMetricsServer below), not on the
-// application port — keeps the scrape endpoint unauthenticated without
-// exposing it alongside application traffic.
-const metricsServer = startMetricsServer({
-  appPort: PORT,
-  metricsPort: env.METRICS_PORT,
-  contentType: promClient.register.contentType,
-  getMetrics: () => promClient.register.metrics(),
-  log: fastify.log,
-  scrapeToken: env.METRICS_SCRAPE_TOKEN,
-});
-
 const start = async () => {
   try {
     await runStartupChecks({
@@ -2105,6 +2155,14 @@ const start = async () => {
 
     // Warm up cache from latest Redis snapshot (#232)
     await warmupCacheFromRedis();
+    // Honor admin rate overrides persisted in Redis so they apply on every replica.
+    {
+      const overrides = await readRateOverrides();
+      if (Object.keys(overrides).length > 0) {
+        Object.assign(cache.rates, overrides);
+        fastify.log.warn({ rates: overrides }, "Applied persisted admin rate overrides");
+      }
+    }
     // Seed the snapshot store so history is queryable from the very first request
     await storeRateSnapshot(cache.rates).catch((err) => {
       fastify.log.warn({ err }, "Failed to store initial rate snapshot");
@@ -2126,7 +2184,7 @@ const start = async () => {
     startRefreshLoop();
 
     // #387 — Redis memory monitoring: update prom gauges every 30 s
-    startRedisMemoryMonitor(redis, fastify.log, {
+    redisMemoryMonitorHandle = startRedisMemoryMonitor(redis, fastify.log, {
       intervalMs: 30_000,
       warnThresholdRatio: 0.8,
     });
@@ -2146,7 +2204,8 @@ const start = async () => {
     );
 
     // Wire up gauge updates alongside the shared logger-based monitor
-    setInterval(async () => {
+    let lastEvictedKeys = 0;
+    gaugeUpdateIntervalHandle = setInterval(async () => {
       try {
         const [memInfo, statsInfo] = await Promise.all([
           redis.info("memory"),
@@ -2155,11 +2214,29 @@ const start = async () => {
         const usedMemMatch = memInfo.match(/^used_memory:(\d+)/m);
         const evictedMatch = statsInfo.match(/^evicted_keys:(\d+)/m);
         if (usedMemMatch) redisMemoryGauge.set(parseInt(usedMemMatch[1], 10));
-        if (evictedMatch) redisEvictedCounter.reset(); // counter only grows; set abs value via inc
+        if (evictedMatch) {
+          const evictedKeys = parseInt(evictedMatch[1], 10);
+          const delta = evictedKeys - lastEvictedKeys;
+          lastEvictedKeys = evictedKeys;
+          if (delta > 0) redisEvictedCounter.inc(delta);
+        }
       } catch {
         // non-fatal
       }
     }, 30_000);
+
+    // Served on its own port (see startMetricsServer), not on the
+    // application port — keeps the scrape endpoint unauthenticated without
+    // exposing it alongside application traffic.
+    promClient.collectDefaultMetrics();
+    metricsServer = startMetricsServer({
+      appPort: PORT,
+      metricsPort: env.METRICS_PORT,
+      contentType: promClient.register.contentType,
+      getMetrics: () => promClient.register.metrics(),
+      log: fastify.log,
+      scrapeToken: env.METRICS_SCRAPE_TOKEN,
+    });
 
     await fastify.listen({ port: PORT, host: "0.0.0.0" });
   } catch (err) {
