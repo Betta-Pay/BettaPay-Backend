@@ -4666,10 +4666,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the new asset is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return reply.code(201).send({ data: asset });
       } catch (error: any) {
@@ -4735,10 +4732,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the update is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return { data: asset };
       } catch (error: any) {
@@ -4793,10 +4787,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the deletion is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return reply.code(204).send();
       } catch (error: any) {
