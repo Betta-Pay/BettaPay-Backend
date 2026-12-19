@@ -1572,7 +1572,7 @@ export function buildApp(opts: AppOptions = {}) {
   // Zod validation runs inside route handlers after this global preHandler, so
   // schemas receive trimmed, control-character-free, NFC-normalized strings.
 
-  auditRouteAuthPolicy(fastify);
+  auditRouteAuthPolicy(fastify, { mode: "enforce" });
 
   // Persist authentication rejections to the audit log (#665). Auth probing was
   // log-only, so security review had no queryable rejection history; this adds
@@ -3668,28 +3668,32 @@ fastify.get('/api/admin/auth/ip-score', {
   fastify.get<{
     Params: { id: string };
     Querystring: { includeEvents?: string };
-  }>("/api/payments/:id", async (request, reply) => {
-    const { id } = request.params;
-    const payment = await prisma.payment.findUnique({ where: { id } });
-    if (!payment)
-      return reply
-        .code(404)
-        .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
+  }>(
+    "/api/payments/:id",
+    { preValidation: [fastify.authenticate] },
+    async (request, reply) => {
+      const { id } = request.params;
+      const payment = await prisma.payment.findUnique({ where: { id } });
+      if (!payment)
+        return reply
+          .code(404)
+          .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
 
-    // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
-    // enrichment source only: if it is unavailable, `events` is null and the
-    // payment is still returned so the endpoint never fails on indexer issues.
-    if (request.query.includeEvents === "true") {
-      // Forward tracing headers so the indexer call is part of the same trace (#118).
-      const events = await indexerClient.getPaymentEvents(
-        payment.merchantId,
-        request.headers,
-      );
-      return { data: { ...payment, events } };
-    }
+      // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
+      // enrichment source only: if it is unavailable, `events` is null and the
+      // payment is still returned so the endpoint never fails on indexer issues.
+      if (request.query.includeEvents === "true") {
+        // Forward tracing headers so the indexer call is part of the same trace (#118).
+        const events = await indexerClient.getPaymentEvents(
+          payment.merchantId,
+          request.headers,
+        );
+        return { data: { ...payment, events } };
+      }
 
-    return { data: payment };
-  });
+      return { data: payment };
+    },
+  );
 
   // GET /api/payments/:id/events — ordered on-chain event trail for one payment.
   //
