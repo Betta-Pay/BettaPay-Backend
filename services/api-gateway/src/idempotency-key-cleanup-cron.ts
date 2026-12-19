@@ -180,6 +180,8 @@ export function startIdempotencyKeyCleanupCron(
   };
 
   cronInterval = setInterval(runJob, intervalMs);
+  // Don't hold the event loop open just for the cleanup timer (#1205).
+  cronInterval.unref();
 }
 
 export function stopIdempotencyKeyCleanupCron() {

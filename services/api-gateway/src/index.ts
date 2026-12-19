@@ -4912,6 +4912,7 @@ export async function warmupDownstreamServices(
 let mainApp: ReturnType<typeof Fastify> | null = null;
 let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
 let mainWebhookQueue: ReturnType<typeof createWebhookQueue> | null = null;
+let redisMemoryMonitor: ReturnType<typeof startRedisMemoryMonitor> | null = null;
 let shuttingDown = false;
 
 export function setSharedPgPool(pool: pg.Pool | null): void {
@@ -4953,6 +4954,12 @@ export async function shutdown(signal: string, exitProcess: boolean = true) {
     // Stop crons first so no new jobs are enqueued
     stopAbandonedPaymentsCron();
     stopIdempotencyKeyCleanupCron();
+
+    // Stop the Redis memory monitor (#1205) so no timer outlives shutdown
+    if (redisMemoryMonitor) {
+      redisMemoryMonitor.stop();
+      redisMemoryMonitor = null;
+    }
 
     // Close the webhook queue after crons stop, before Prisma disconnect
     if (mainWebhookQueue) {
@@ -5046,7 +5053,7 @@ const start = async () => {
     await warmupDownstreamServices(env, app.log);
 
     // #387 — Redis memory monitoring
-    startRedisMemoryMonitor(redis, app.log);
+    redisMemoryMonitor = startRedisMemoryMonitor(redis, app.log);
 
     if (process.env.NODE_ENV !== "test") {
       const webhookQueue = createWebhookQueue("gateway-expired-webhooks", {

@@ -212,6 +212,8 @@ export function startAbandonedPaymentsCron(
 
   const runJob = () => autoExpireAbandonedPayments(prisma, logger, validHours, webhookQueue, redis).catch(err => logger.error({ err }, 'Abandoned payments cron job failed unexpectedly.'));
   cronInterval = setInterval(runJob, intervalMs);
+  // Don't hold the event loop open just for the sweep timer (#1205).
+  cronInterval.unref();
 }
 
 export function stopAbandonedPaymentsCron() {
