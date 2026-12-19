@@ -14,13 +14,18 @@ process.env.AUTH_IP_THRESHOLD = '1000000';
 
 const WEBHOOK_ID = '11111111-1111-4111-a111-111111111111';
 const OTHER_WEBHOOK_ID = '22222222-2222-4222-a222-222222222222';
+const LEGACY_WEBHOOK_ID = 'wh_0123456789abcdef0123456789abcdef';
 const MERCHANT_ID = 'merch_replay_001';
 
 function makeMockPrisma() {
   const prisma = createMockPrisma() as any;
   prisma.webhookSubscription = {
     findUnique: async ({ where }: any) => {
-      if (where.id === WEBHOOK_ID || where.id === OTHER_WEBHOOK_ID) {
+      if (
+        where.id === WEBHOOK_ID ||
+        where.id === OTHER_WEBHOOK_ID ||
+        where.id === LEGACY_WEBHOOK_ID
+      ) {
         return { id: where.id, merchantId: MERCHANT_ID, url: 'https://example.com/hook' };
       }
       return null;
@@ -211,6 +216,41 @@ test('POST /api/webhooks/:id/test: valid UUID proxies normally to indexer servic
     t.equal(res.statusCode, 200, 'returns 200 for valid UUID id');
     t.ok(indexerCalledWith !== null, 'indexer service was called');
     t.equal(indexerCalledWith?.id, WEBHOOK_ID, 'indexer was called with correct webhook id');
+    t.equal(indexerCalledWith?.merchantId, MERCHANT_ID, 'indexer was called with correct merchant id');
+  } finally {
+    await app.close();
+  }
+  t.end();
+});
+
+test('POST /api/webhooks/:id/test: legacy wh_<32hex> ids are accepted and proxied (#1193)', async (t) => {
+  let indexerCalledWith: { id: string; merchantId: string } | null = null;
+  const prisma = makeMockPrisma();
+  const redis = makeFakeRedis();
+  const mockIndexer = {
+    getPaymentEvents: async () => [],
+    testWebhook: async (id: string, merchantId: string) => {
+      indexerCalledWith = { id, merchantId };
+      return { success: true, statusCode: 200 };
+    },
+  };
+  const app = buildApp({
+    prisma,
+    redis: redis as any,
+    indexerClient: mockIndexer as any,
+    logger: false,
+  });
+  await app.ready();
+  const token = generateTestJwt(app, { merchantId: MERCHANT_ID, ownerId: 'u-replay' });
+
+  try {
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/webhooks/${LEGACY_WEBHOOK_ID}/test`,
+      headers: { authorization: `Bearer ${token}`, 'x-csrf-check': '1' },
+    });
+    t.equal(res.statusCode, 200, 'returns 200 for legacy wh_ id');
+    t.equal(indexerCalledWith?.id, LEGACY_WEBHOOK_ID, 'indexer was called with the legacy id');
     t.equal(indexerCalledWith?.merchantId, MERCHANT_ID, 'indexer was called with correct merchant id');
   } finally {
     await app.close();

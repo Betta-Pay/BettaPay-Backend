@@ -2574,7 +2574,20 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
-  const WebhookTestParams = z.object({ id: z.string().uuid() });
+  // #1193 — subscription ids are UUIDs from the indexer, but subscriptions
+  // created before that migration carry legacy "wh_"-prefixed 32-hex ids.
+  // Accept both so POST /api/webhooks/:id/test works for every subscription.
+  const WEBHOOK_SUBSCRIPTION_ID_PATTERN =
+    /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|wh_[0-9a-fA-F]{32})$/;
+
+  const WebhookTestParams = z.object({
+    id: z
+      .string()
+      .regex(
+        WEBHOOK_SUBSCRIPTION_ID_PATTERN,
+        "Invalid webhook id: must be a UUID or a legacy wh_<id>",
+      ),
+  });
 
   fastify.post<{ Params: { id: string } }>(
     "/api/webhooks/:id/test",
@@ -2585,7 +2598,10 @@ fastify.get('/api/admin/auth/ip-score', {
           type: "object",
           required: ["id"],
           properties: {
-            id: { type: "string", format: "uuid" },
+            id: {
+              type: "string",
+              pattern: WEBHOOK_SUBSCRIPTION_ID_PATTERN.source,
+            },
           },
         },
       },
@@ -2598,7 +2614,7 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(
             createErrorResponse(
               ErrorCodes.VALIDATION_ERROR,
-              "Invalid webhook id: must be a valid UUID",
+              "Invalid webhook id: must be a UUID or a legacy wh_<id>",
             ),
           );
       }
