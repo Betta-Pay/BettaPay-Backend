@@ -61,9 +61,12 @@ export function createSettlementClient(options: SettlementClientOptions): Settle
     incomingHeaders: IncomingHeaders = {}
   ): Promise<SettlementClientResult> {
     const url = `${root}/api/settlements`;
+    const rawIdempotencyKey = incomingHeaders['idempotency-key'];
+    const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
     const headers = propagateTracingHeaders(incomingHeaders, {
       ...authHeaders,
       'content-type': 'application/json',
+      ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
     });
 
     const controller = new AbortController();
