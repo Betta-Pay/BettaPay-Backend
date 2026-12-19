@@ -54,6 +54,7 @@ import {
   auditRouteAuthPolicy,
   installCrashHandlers,
 } from "@bettapay/validation";
+import { closeWorkerWithTimeout, trackActiveJob } from "@bettapay/worker-shutdown";
 import {
   createHistoryQuerySchema,
   createQuoteQuerySchema,
@@ -1159,6 +1160,8 @@ cleanupWorker.on("error", (err) => {
   fastify.log.error({ err: err.message }, "Rate history cleanup worker error");
 });
 
+const getActiveCleanupJob = trackActiveJob(cleanupWorker);
+
 cleanupQueue.on("error", (err) => {
   fastify.log.error({ err: err.message }, "Rate history cleanup queue error");
 });
@@ -1987,6 +1990,8 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
 // ── Start ──────────────────────────────────────────────────────────────────
 
 let shuttingDown = false;
+let redisMemoryMonitorHandle: { stop: () => void } | null = null;
+let gaugeUpdateIntervalHandle: ReturnType<typeof setInterval> | null = null;
 
 async function shutdown(signal: string) {
   if (shuttingDown) return;
@@ -2012,14 +2017,25 @@ async function shutdown(signal: string) {
       clearInterval(fallbackWarningIntervalHandle);
       fallbackWarningIntervalHandle = null;
     }
-    // #753 — bound worker.close() with a 10s timeout race so a wedged
-    // connection cannot block the entire shutdown sequence.
-    await Promise.race([
-      cleanupWorker.close(),
-      new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
-    ]);
+    if (redisMemoryMonitorHandle !== null) {
+      redisMemoryMonitorHandle.stop();
+      redisMemoryMonitorHandle = null;
+    }
+    if (gaugeUpdateIntervalHandle !== null) {
+      clearInterval(gaugeUpdateIntervalHandle);
+      gaugeUpdateIntervalHandle = null;
+    }
+    // #753 — drain active jobs and bound worker.close() with a timeout so a
+    // wedged connection cannot block the entire shutdown sequence.
+    await closeWorkerWithTimeout(
+      cleanupWorker,
+      "fx-rate-history-cleanup",
+      fastify.log,
+      getActiveCleanupJob,
+    );
     await cleanupQueue.close();
     await fastify.close();
+    await redis.quit().catch(() => {});
     await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
 
     clearTimeout(forceExit);
@@ -2127,7 +2143,7 @@ const start = async () => {
     startRefreshLoop();
 
     // #387 — Redis memory monitoring: update prom gauges every 30 s
-    startRedisMemoryMonitor(redis, fastify.log, {
+    redisMemoryMonitorHandle = startRedisMemoryMonitor(redis, fastify.log, {
       intervalMs: 30_000,
       warnThresholdRatio: 0.8,
     });
@@ -2147,7 +2163,7 @@ const start = async () => {
     );
 
     // Wire up gauge updates alongside the shared logger-based monitor
-    setInterval(async () => {
+    gaugeUpdateIntervalHandle = setInterval(async () => {
       try {
         const [memInfo, statsInfo] = await Promise.all([
           redis.info("memory"),
