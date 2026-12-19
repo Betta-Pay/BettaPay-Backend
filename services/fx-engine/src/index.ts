@@ -280,12 +280,12 @@ let redis!: Redis;
 const SNAPSHOT_KEY = "fx:rate_snapshots";
 const SNAPSHOT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
-async function storeRateSnapshot(rates: Record<string, number>): Promise<void> {
+async function storeRateSnapshot(rates: Record<string, number>, batchId?: string): Promise<void> {
   const now = Date.now();
   const cutoff = now - SNAPSHOT_RETENTION_MS;
   await redis
     .pipeline()
-    .zadd(SNAPSHOT_KEY, now, JSON.stringify({ ts: now, rates }))
+    .zadd(SNAPSHOT_KEY, now, JSON.stringify({ ts: now, rates, batchId }))
     .zremrangebyscore(SNAPSHOT_KEY, "-inf", cutoff)
     .exec();
 }
@@ -301,7 +301,7 @@ function updateBaseRates(updated: Record<string, number>, batchId: string, newly
   }
   cache.cachedAt = now;
   computedRateCache.clear();
-  storeRateSnapshot({ ...cache.rates }).catch(() => {}); // Redis errors are non-fatal
+  storeRateSnapshot({ ...cache.rates }, batchId).catch(() => {}); // Redis errors are non-fatal
 }
 
 // ── SSRF prevention (issue #1047) ──────────────────────────────────────────
@@ -720,7 +720,11 @@ async function refreshTick(): Promise<void> {
         1,
       );
       if (redisMembers.length) {
-        const snapshot = JSON.parse(redisMembers[0]) as { ts: number; rates: Record<string, number> };
+        const snapshot = JSON.parse(redisMembers[0]) as {
+          ts: number;
+          rates: Record<string, number>;
+          batchId?: string;
+        };
         if (snapshot.ts > cache.cachedAt) {
           fastify.log.info(
             { snapshotTs: snapshot.ts, localCachedAt: cache.cachedAt },
@@ -735,8 +739,9 @@ async function refreshTick(): Promise<void> {
           }
           if (Object.keys(validatedRates).length > 0) {
             await applyPersistedOverrides(validatedRates);
-            updateBaseRates(validatedRates, randomUUID());
-            computedRateCache.clear();
+            // Keep the snapshot's batchId so cross-rates from this sync do not
+            // look like mixed fetch cycles. updateBaseRates clears computedRateCache.
+            updateBaseRates(validatedRates, snapshot.batchId ?? randomUUID());
           }
           return;
         }
@@ -887,6 +892,7 @@ async function warmupCacheFromRedis(): Promise<void> {
     const snapshot = JSON.parse(members[0]) as {
       ts: number;
       rates: Record<string, number>;
+      batchId?: string;
     };
     const validatedRates: Record<string, number> = {};
 
@@ -952,8 +958,9 @@ async function warmupCacheFromRedis(): Promise<void> {
     // overwriting it with Date.now() (issue #1045).
     const snapshotCachedAt = snapshot.ts;
     cache.rates = validatedRates;
+    const warmupBatchId = snapshot.batchId ?? randomUUID();
     cache.batchIds = Object.fromEntries(
-      Object.keys(validatedRates).map((c) => [c, randomUUID()]),
+      Object.keys(validatedRates).map((c) => [c, warmupBatchId]),
     );
     // Keep existing rateCachedAt entries for validated currencies; unset others
     for (const [currency, rate] of Object.entries(validatedRates)) {
