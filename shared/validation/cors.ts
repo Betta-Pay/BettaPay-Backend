@@ -117,7 +117,7 @@ export function resolveAllowedOrigins(
   const result = schema.safeParse(origins);
 
   if (!result.success) {
-    return { origins: [], error: result.error.errors[0].message };
+    return { origins: [], error: result.error.issues[0].message };
   }
 
   return { origins: result.data };

@@ -25,8 +25,8 @@ test("quote amount validation rejects zero, negative, NaN and Infinity", () => {
     const result = schema.safeParse({ amount });
     assert.equal(result.success, false, `${amount} is rejected`);
     if (!result.success) {
-      assert.deepEqual(result.error.errors[0].path, ["amount"], `${amount} names the field`);
-      assert.equal(result.error.errors[0].message, POSITIVE_AMOUNT_MESSAGE);
+      assert.deepEqual(result.error.issues[0].path, ["amount"], `${amount} names the field`);
+      assert.equal(result.error.issues[0].message, POSITIVE_AMOUNT_MESSAGE);
     }
   }
 });

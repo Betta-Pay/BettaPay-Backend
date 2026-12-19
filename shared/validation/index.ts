@@ -108,7 +108,7 @@ export const EnvSchema = z
     PORT: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("3000"),
+      .prefault("3000"),
 
     // Metrics server port (#835) — when set, overrides the default derived port
     // (appPort + 1000). Validated as an integer in the valid TCP port range [0, 65535].
@@ -140,11 +140,11 @@ export const EnvSchema = z
     READ_TIMEOUT_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("2000"),
+      .prefault("2000"),
     WRITE_TIMEOUT_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("30000"),
+      .prefault("30000"),
 
     // Logging — pino level for the shared logger config (#119).
     LOG_LEVEL: z
@@ -163,7 +163,7 @@ export const EnvSchema = z
     FEES_DEFAULT_BPS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("100"),
+      .prefault("100"),
 
     // Volume-based fee discount tiers — optional JSON array of tier objects.
     // Each tier defines a minimum monthly gross volume threshold (in USD/USDC)
@@ -227,18 +227,18 @@ export const EnvSchema = z
     AUTH_MAX_FAILED_ATTEMPTS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("5"),
+      .prefault("5"),
     AUTH_LOCKOUT_MINUTES: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("15"),
+      .prefault("15"),
 
     // Indexer RPC backoff ceiling. Doubles the wait interval on 429s up to
     // this maximum value.
     MAX_BACKOFF_INTERVAL_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("300000"),
+      .prefault("300000"),
 
     // Inter-service auth — shared secret presented in the `x-service-token` header
     // on internal (service-to-service) calls. Required so services fail fast
@@ -276,26 +276,26 @@ export const EnvSchema = z
       .string()
       .transform((s) => parseInt(s, 10))
       .pipe(z.number().int().min(1).max(10000))
-      .default("10"),
+      .prefault("10"),
     DATABASE_POOL_TIMEOUT: z
       .string()
       .transform((s) => parseInt(s, 10))
       .pipe(z.number().int().min(1).max(3600))
-      .default("10"),
+      .prefault("10"),
 
     // Redis — optional, falls back to localhost
     REDIS_URL: z.string().default("redis://localhost:6379"),
     REDIS_MAX_RETRIES: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("3"),
+      .prefault("3"),
 
     // BullMQ degraded health threshold — waiting jobs strictly above this count
     // flip service health to degraded (#896).
     BULLMQ_WAITING_DEGRADED_THRESHOLD: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("1000")
+      .prefault("1000")
       .refine((val) => Number.isFinite(val) && val > 0, {
         message: "BULLMQ_WAITING_DEGRADED_THRESHOLD must be a positive integer",
       }),
@@ -304,7 +304,7 @@ export const EnvSchema = z
     MERCHANT_MAX_CONCURRENCY: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("10"),
+      .prefault("10"),
 
     // Stellar
     STELLAR_RPC_URL: z
@@ -348,7 +348,7 @@ export const EnvSchema = z
     TRUSTED_PROXY_COUNT: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("0"),
+      .prefault("0"),
 
     // FX Engine — live rate fetching and caching
     RATES_API_URL: z
@@ -360,18 +360,18 @@ export const EnvSchema = z
     RATES_REFRESH_INTERVAL_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("60000"),
+      .prefault("60000"),
     RATES_CACHE_TTL_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("60000"),
+      .prefault("60000"),
 
     // FX Engine — circuit breaker cooldown before probing CoinGecko again
     // after 5 consecutive failures. Default: 5 minutes.
     CIRCUIT_BREAKER_COOLDOWN_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("300000"),
+      .prefault("300000"),
 
     // FX Engine — maximum allowed deviation (in basis points) between the
     // current cached rate and a newly fetched rate. When the deviation
@@ -380,13 +380,13 @@ export const EnvSchema = z
     MAX_DEVIATION_BPS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("2000"),
+      .prefault("2000"),
 
     // FX Engine — staleness threshold (seconds)
     MAX_STALE_SECONDS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("300")
+      .prefault("300")
       .refine((val) => Number.isFinite(val) && val > 0, {
         message: "MAX_STALE_SECONDS must be a positive integer",
       }),
@@ -395,11 +395,11 @@ export const EnvSchema = z
     DEFAULT_SLIPPAGE_BPS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("50"),
+      .prefault("50"),
     MAX_SLIPPAGE_BPS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("500"),
+      .prefault("500"),
 
     // FX Engine — maximum accepted body size for the quote verification
     // route. Configurable so operators can tighten the limit without a code
@@ -407,7 +407,7 @@ export const EnvSchema = z
     FX_QUOTE_BODY_LIMIT_BYTES: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("1048576")
+      .prefault("1048576")
       .refine((val) => Number.isFinite(val) && val > 0, {
         message: "FX_QUOTE_BODY_LIMIT_BYTES must be a positive integer",
       }),
@@ -416,14 +416,14 @@ export const EnvSchema = z
     QUOTE_MIN_AGE_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("1000")
+      .prefault("1000")
       .refine((val) => Number.isFinite(val) && val > 0, {
         message: "QUOTE_MIN_AGE_MS must be a positive integer",
       }),
     QUOTE_MAX_LIFETIME_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("300000")
+      .prefault("300000")
       .refine((val) => Number.isFinite(val) && val > 0, {
         message: "QUOTE_MAX_LIFETIME_MS must be a positive integer",
       }),
@@ -432,14 +432,14 @@ export const EnvSchema = z
     INDEXER_LAG_WARN_THRESHOLD: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("10"),
+      .prefault("10"),
 
     // Indexer — smart startup ledger discovery (#352)
     // When no indexed events exist, start from max(1, tip - INITIAL_BACKFILL_LEDGERS).
     INITIAL_BACKFILL_LEDGERS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("1000"),
+      .prefault("1000"),
     // Manual override: skip auto-discovery and start from this ledger.
     INDEX_FROM_LEDGER: z.string().optional(),
 
@@ -447,13 +447,13 @@ export const EnvSchema = z
     POLL_TIMEOUT_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("30000"),
+      .prefault("30000"),
 
     // Indexer — Event retention policy
     EVENT_RETENTION_DAYS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("30")
+      .prefault("30")
       .refine((val) => {
         // Use createValidationContext so env-aware branching is centralised
         // rather than duplicated inline with raw process.env access.
@@ -468,7 +468,7 @@ export const EnvSchema = z
     RATE_HISTORY_RETENTION_DAYS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("7")
+      .prefault("7")
       .refine((val) => val >= 1, {
         message: "RATE_HISTORY_RETENTION_DAYS must be >= 1",
       }),
@@ -478,14 +478,14 @@ export const EnvSchema = z
     BATCH_INTERVAL_SECONDS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("300")
+      .prefault("300")
       .refine((val) => Number.isFinite(val) && val >= 1 && val <= 86400, {
         message: "BATCH_INTERVAL_SECONDS must be between 1 and 86400",
       }),
     BATCH_MIN_COUNT: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("2")
+      .prefault("2")
       .refine((val) => Number.isFinite(val) && val >= 1 && val <= 10000, {
         message: "BATCH_MIN_COUNT must be between 1 and 10000",
       }),
@@ -493,7 +493,7 @@ export const EnvSchema = z
     BATCH_VOLUME_THRESHOLD: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("0")
+      .prefault("0")
       .refine((val) => Number.isFinite(val) && Number.isInteger(val) && val >= 0, {
         message: "BATCH_VOLUME_THRESHOLD must be >= 0",
       }),
@@ -502,7 +502,7 @@ export const EnvSchema = z
     BATCH_MAX_SIZE: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("0")
+      .prefault("0")
       .refine((val) => Number.isFinite(val) && val >= 0, {
         message: "BATCH_MAX_SIZE must be >= 0",
       }),
@@ -513,13 +513,13 @@ export const EnvSchema = z
     DAILY_SETTLEMENT_VOLUME_LIMIT: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("100000"),
+      .prefault("100000"),
 
     // Settlement Engine — worker job timeout (ms)
     SETTLEMENT_JOB_TIMEOUT_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("30000")
+      .prefault("30000")
       .refine((val) => Number.isFinite(val) && val > 0, {
         message: "SETTLEMENT_JOB_TIMEOUT_MS must be a positive integer",
       }),
@@ -531,7 +531,7 @@ export const EnvSchema = z
     ABANDONMENT_THRESHOLD_MINUTES: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("1440"),
+      .prefault("1440"),
     // Payment abandonment timeout (hours) — payments in 'initiated' state older
     // than this are transitioned to 'cancelled' by the abandoned-payments cron.
     // Sane bounds: 1 hour minimum to 168 hours (7 days) maximum. Default: 24 hours.
@@ -546,13 +546,13 @@ export const EnvSchema = z
     ABANDONED_PAYMENTS_CRON_INTERVAL_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("3600000"),
+      .prefault("3600000"),
     // How often the idempotency-key cleanup cron runs (ms). Default matches
     // the cron's current inline fallback (api-gateway/src/idempotency-key-cleanup-cron.ts).
     IDEMPOTENCY_KEY_CLEANUP_CRON_INTERVAL_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
-      .default("3600000"),
+      .prefault("3600000"),
 
     // Rate-limit kill-switch. Validated here so a typo like "False" (capital
     // F) fails fast at boot instead of silently being treated as enabled —
@@ -728,7 +728,7 @@ export function validateEnv(env: Record<string, unknown>): Env {
     };
   } catch (error) {
     if (error instanceof z.ZodError) {
-      const message = error.errors
+      const message = error.issues
         .map((e) => formatEnvIssue(e, env))
         .join("\n");
       throw new Error(
