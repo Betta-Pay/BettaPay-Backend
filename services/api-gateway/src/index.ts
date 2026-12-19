@@ -153,6 +153,7 @@ import {
 } from "./idempotency-key-cleanup-cron.js";
 import {
   createWebhookQueue,
+  createWebhookWorker,
   type WebhookJobData,
 } from "@bettapay/webhook-delivery";
 import { Queue } from "bullmq";
@@ -177,6 +178,9 @@ declare module "fastify" {
 // interface is generic, and merging a non-generic declaration into it is an
 // error.
 type AuthFailureMarkedRequest = FastifyRequest & { authFailed?: boolean };
+type ConcurrencyAcquiredRequest = FastifyRequest & {
+  __concurrencyAcquired?: boolean;
+};
 
 // #913 — payments listing bounds, named here so the route and its OpenAPI
 // schema cannot drift from the validation schema in @bettapay/validation.
@@ -915,6 +919,10 @@ export async function buildApp(opts: AppOptions = {}) {
     },
   });
 
+  // #386 — exponential backoff retry strategy
+  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
+  sharedRedis = redis;
+
   registerRequestId(fastify);
   registerErrorHandler(fastify);
   registerTracing(fastify);
@@ -1014,6 +1022,11 @@ export async function buildApp(opts: AppOptions = {}) {
   fastify.addHook(
     "onRequest",
     async (request: FastifyRequest, reply: FastifyReply) => {
+      (request as FastifyRequest & { __startTime?: number }).__startTime =
+        Date.now();
+      const abortController = new AbortController();
+      (request as FastifyRequest & { __abortController?: AbortController })
+        .__abortController = abortController;
       const configured = GATEWAY_TIMEOUT_CONFIG.requestTimeoutMs;
       const requested = Number(request.headers[CLIENT_TIMEOUT_HEADER]);
       const limitMs =
@@ -1021,7 +1034,10 @@ export async function buildApp(opts: AppOptions = {}) {
           ? requested
           : configured;
       const timer = setTimeout(() => {
-        if (reply.sent) return;
+        if (reply.sent || reply.raw.headersSent || reply.raw.writableEnded) {
+          return;
+        }
+        abortController.abort();
         request.log.warn(
           { method: request.method, url: request.url, limitMs },
           "Request timed out",
@@ -1526,6 +1542,7 @@ export async function buildApp(opts: AppOptions = {}) {
               ),
             );
         }
+        (request as ConcurrencyAcquiredRequest).__concurrencyAcquired = true;
       } catch (err) {
         request.log.error(
           { err, merchantId },
@@ -1538,6 +1555,10 @@ export async function buildApp(opts: AppOptions = {}) {
   fastify.addHook(
     "onResponse",
     async (request: FastifyRequest) => {
+      const marked = request as ConcurrencyAcquiredRequest;
+      if (!marked.__concurrencyAcquired) return;
+      marked.__concurrencyAcquired = false;
+
       const merchantId = (request.user as any)?.merchantId;
       if (!merchantId) return;
 
@@ -1624,7 +1645,12 @@ export async function buildApp(opts: AppOptions = {}) {
 
   const domainEvents =
     opts.domainEventsQueue ??
-    new Queue("domain-events", { connection: redis });
+    new Queue("domain-events", {
+      connection: {
+        url: env.REDIS_URL,
+        maxRetriesPerRequest: null,
+      },
+    });
 
   if (typeof (domainEvents as any)?.on === "function") {
     (domainEvents as any).on("error", (err: unknown) => {
@@ -5205,6 +5231,7 @@ let mainApp: ReturnType<typeof Fastify> | null = null;
 let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
 let mainWebhookQueue: ReturnType<typeof createWebhookQueue> | null = null;
 let redisMemoryMonitor: ReturnType<typeof startRedisMemoryMonitor> | null = null;
+let mainWebhookWorker: ReturnType<typeof createWebhookWorker> | null = null;
 let shuttingDown = false;
 
 export function setSharedPgPool(pool: pg.Pool | null): void {
@@ -5253,11 +5280,20 @@ export async function shutdown(signal: string, exitProcess: boolean = true) {
       redisMemoryMonitor = null;
     }
 
+    // Drain the webhook worker, then close the queue, before Prisma disconnect
+    if (mainWebhookWorker) {
+      await mainWebhookWorker.close().catch((err: unknown) => {
+        app?.log.warn({ err }, "Webhook worker close failed during shutdown (non-fatal)");
+      });
+      mainWebhookWorker = null;
+    }
+
     // Close the webhook queue after crons stop, before Prisma disconnect
     if (mainWebhookQueue) {
       await mainWebhookQueue.close().catch((err: unknown) => {
         app?.log.warn({ err }, "Webhook queue close failed during shutdown (non-fatal)");
       });
+      mainWebhookQueue = null;
     }
 
     if (app) {
@@ -5352,6 +5388,24 @@ const start = async () => {
         url: env.REDIS_URL,
       });
       mainWebhookQueue = webhookQueue;
+      const webhookWorker = createWebhookWorker(
+        "gateway-expired-webhooks",
+        {
+          url: env.REDIS_URL,
+          maxRetriesPerRequest: null,
+        },
+        {
+          logger: {
+            info: (obj: Record<string, unknown>, msg: string) =>
+              app.log.info(obj, msg),
+            warn: (obj: Record<string, unknown>, msg: string) =>
+              app.log.warn(obj, msg),
+            error: (obj: Record<string, unknown>, msg: string) =>
+              app.log.error(obj, msg),
+          },
+        },
+      );
+      mainWebhookWorker = webhookWorker;
       startAbandonedPaymentsCron(
         prisma,
         app.log,
