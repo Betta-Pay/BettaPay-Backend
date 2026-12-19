@@ -4272,8 +4272,8 @@ fastify.get('/api/admin/auth/ip-score', {
           );
       }
 
-      const merchant = await prisma.merchant.findUnique({
-        where: { id: d.merchantId },
+      const merchant = await prisma.merchant.findFirst({
+        where: { id: d.merchantId, deletedAt: null },
       });
 
       if (!merchant) {
