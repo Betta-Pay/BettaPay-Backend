@@ -4455,6 +4455,93 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
+  // Settlement-engine capability proxies (#1190): expose authenticated
+  // merchant/admin access to bulk settlements, retry, batch status, and
+  // reconciliation without requiring callers to reach settlement-engine
+  // directly.
+  const proxySettlementRequest = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    run: () => Promise<{ status: number; body: unknown; contentType: string }>,
+  ) => {
+    try {
+      const result = await run();
+      return reply
+        .code(result.status)
+        .type(result.contentType)
+        .send(result.body);
+    } catch (err) {
+      if (err instanceof SettlementEngineUnavailableError) {
+        request.log.warn({ err }, "settlement-engine unavailable");
+        return reply
+          .code(504)
+          .send(
+            createErrorResponse(
+              ErrorCodes.GATEWAY_TIMEOUT,
+              "Settlement engine unavailable",
+            ),
+          );
+      }
+      throw err;
+    }
+  };
+
+  fastify.post(
+    "/api/settlements/bulk",
+    {
+      preValidation: [fastify.authenticate],
+      preHandler: [logRequestBody],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.bulkSettlement(request.body, request.headers),
+      ),
+  );
+
+  fastify.post<{ Params: { id: string } }>(
+    "/api/settlements/:id/retry",
+    {
+      preValidation: [fastify.authenticate],
+      preHandler: [logRequestBody],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.retrySettlement(request.params.id, request.headers),
+      ),
+  );
+
+  fastify.get<{ Params: { batchId: string } }>(
+    "/api/settlements/batch/:batchId/status",
+    {
+      preValidation: [fastify.authenticate],
+      config: { rateLimit: { max: 60, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.getBatchStatus(
+          request.params.batchId,
+          request.headers,
+        ),
+      ),
+  );
+
+  fastify.get(
+    "/api/settlements/reconcile",
+    {
+      preValidation: [fastify.authenticate],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.reconcile(
+          (request.query ?? {}) as Record<string, string | undefined>,
+          request.headers,
+        ),
+      ),
+  );
+
   fastify.get(
     "/api/admin/audit-log",
     {
