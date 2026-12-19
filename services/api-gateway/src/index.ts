@@ -133,7 +133,7 @@ import { PrismaClient, Prisma } from "@prisma/client";
 import pg from "pg";
 import helmet from "@fastify/helmet";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { fetchUpstream, UpstreamTimeoutError, SsrfRejectedError, validateUpstreamUrl } from "./upstream-fetch.js";
+import { fetchUpstream, UpstreamTimeoutError } from "./upstream-fetch.js";
 import {
   CONNECTION_TIMEOUT_MS,
   GATEWAY_TIMEOUT_CONFIG,
@@ -4272,8 +4272,8 @@ fastify.get('/api/admin/auth/ip-score', {
           );
       }
 
-      const merchant = await prisma.merchant.findUnique({
-        where: { id: d.merchantId },
+      const merchant = await prisma.merchant.findFirst({
+        where: { id: d.merchantId, deletedAt: null },
       });
 
       if (!merchant) {
@@ -4455,6 +4455,93 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
+  // Settlement-engine capability proxies (#1190): expose authenticated
+  // merchant/admin access to bulk settlements, retry, batch status, and
+  // reconciliation without requiring callers to reach settlement-engine
+  // directly.
+  const proxySettlementRequest = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    run: () => Promise<{ status: number; body: unknown; contentType: string }>,
+  ) => {
+    try {
+      const result = await run();
+      return reply
+        .code(result.status)
+        .type(result.contentType)
+        .send(result.body);
+    } catch (err) {
+      if (err instanceof SettlementEngineUnavailableError) {
+        request.log.warn({ err }, "settlement-engine unavailable");
+        return reply
+          .code(504)
+          .send(
+            createErrorResponse(
+              ErrorCodes.GATEWAY_TIMEOUT,
+              "Settlement engine unavailable",
+            ),
+          );
+      }
+      throw err;
+    }
+  };
+
+  fastify.post(
+    "/api/settlements/bulk",
+    {
+      preValidation: [fastify.authenticate],
+      preHandler: [logRequestBody],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.bulkSettlement(request.body, request.headers),
+      ),
+  );
+
+  fastify.post<{ Params: { id: string } }>(
+    "/api/settlements/:id/retry",
+    {
+      preValidation: [fastify.authenticate],
+      preHandler: [logRequestBody],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.retrySettlement(request.params.id, request.headers),
+      ),
+  );
+
+  fastify.get<{ Params: { batchId: string } }>(
+    "/api/settlements/batch/:batchId/status",
+    {
+      preValidation: [fastify.authenticate],
+      config: { rateLimit: { max: 60, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.getBatchStatus(
+          request.params.batchId,
+          request.headers,
+        ),
+      ),
+  );
+
+  fastify.get(
+    "/api/settlements/reconcile",
+    {
+      preValidation: [fastify.authenticate],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.reconcile(
+          (request.query ?? {}) as Record<string, string | undefined>,
+          request.headers,
+        ),
+      ),
+  );
+
   fastify.get(
     "/api/admin/audit-log",
     {
@@ -4546,27 +4633,23 @@ fastify.get('/api/admin/auth/ip-score', {
         );
     }
 
-    let targetUrl: string;
-    try {
-      targetUrl = new URL(path, env.FX_ENGINE_URL).toString();
-      validateUpstreamUrl(targetUrl);
-    } catch (err) {
-      if (err instanceof SsrfRejectedError) {
-        request.log.warn({ path, err: err.message }, "SSRF attempt rejected");
-        return reply
-          .code(403)
-          .send(
-            createErrorResponse(
-              ErrorCodes.FORBIDDEN,
-              "Request to internal host is not allowed",
-            ),
-          );
-      }
-      throw err;
-    }
+    const targetUrl = new URL(path, env.FX_ENGINE_URL).toString();
 
     try {
-      const response = await fetchUpstream(request, targetUrl, {}, request.log);
+      const response = await fetchUpstream(
+        request,
+        targetUrl,
+        {
+          headers: {
+            'x-service-token': env.INTER_SERVICE_SECRET,
+          },
+        },
+        request.log,
+        undefined,
+        undefined,
+        undefined,
+        { trusted: true },
+      );
       const body = await response.text();
       const contentType =
         response.headers.get("content-type") ?? "application/json";

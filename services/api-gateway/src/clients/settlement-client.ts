@@ -27,6 +27,22 @@ export interface SettlementClient {
     payload: unknown,
     incomingHeaders?: IncomingHeaders
   ): Promise<SettlementClientResult>;
+  bulkSettlement(
+    payload: unknown,
+    incomingHeaders?: IncomingHeaders
+  ): Promise<SettlementClientResult>;
+  retrySettlement(
+    id: string,
+    incomingHeaders?: IncomingHeaders
+  ): Promise<SettlementClientResult>;
+  getBatchStatus(
+    batchId: string,
+    incomingHeaders?: IncomingHeaders
+  ): Promise<SettlementClientResult>;
+  reconcile(
+    query: Record<string, string | undefined>,
+    incomingHeaders?: IncomingHeaders
+  ): Promise<SettlementClientResult>;
 }
 
 export const DEFAULT_SETTLEMENT_TIMEOUT_MS = 30_000;
@@ -54,16 +70,35 @@ export function createSettlementClient(options: SettlementClientOptions): Settle
     : {};
 
   const TARGET = 'settlement-engine';
-  const ENDPOINT = '/api/settlements';
 
-  async function createSettlement(
-    payload: unknown,
-    incomingHeaders: IncomingHeaders = {}
+  async function request(
+    method: 'GET' | 'POST',
+    path: string,
+    endpoint: string,
+    opts: {
+      payload?: unknown;
+      query?: Record<string, string | undefined>;
+      incomingHeaders?: IncomingHeaders;
+    } = {}
   ): Promise<SettlementClientResult> {
-    const url = `${root}/api/settlements`;
+    const { payload, query, incomingHeaders = {} } = opts;
+
+    let url = `${root}${path}`;
+    if (query) {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(query)) {
+        if (value !== undefined) params.set(key, value);
+      }
+      const qs = params.toString();
+      if (qs) url += `?${qs}`;
+    }
+
+    const rawIdempotencyKey = incomingHeaders['idempotency-key'];
+    const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
     const headers = propagateTracingHeaders(incomingHeaders, {
       ...authHeaders,
-      'content-type': 'application/json',
+      ...(payload !== undefined ? { 'content-type': 'application/json' } : {}),
+      ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
     });
 
     const controller = new AbortController();
@@ -72,19 +107,19 @@ export function createSettlementClient(options: SettlementClientOptions): Settle
 
     try {
       const response = await fetchImpl(url, {
-        method: 'POST',
+        method,
         headers,
-        body: JSON.stringify(payload),
+        ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
         signal: controller.signal,
       });
 
       const durationSeconds = (Date.now() - startedAt) / 1000;
       const statusCode = String(response.status);
 
-      metrics.duration.observe({ target_service: TARGET, endpoint: ENDPOINT, status_code: statusCode }, durationSeconds);
+      metrics.duration.observe({ target_service: TARGET, endpoint, status_code: statusCode }, durationSeconds);
 
       if (!response.ok) {
-        metrics.failures.inc({ target_service: TARGET, endpoint: ENDPOINT, status_code: statusCode });
+        metrics.failures.inc({ target_service: TARGET, endpoint, status_code: statusCode });
       }
 
       const contentType = response.headers.get('content-type') ?? '';
@@ -135,8 +170,8 @@ export function createSettlementClient(options: SettlementClientOptions): Settle
       const isTimeout = err instanceof Error && err.name === 'AbortError';
       const statusCode = isTimeout ? 'timeout' : 'network_error';
 
-      metrics.failures.inc({ target_service: TARGET, endpoint: ENDPOINT, status_code: statusCode });
-      metrics.duration.observe({ target_service: TARGET, endpoint: ENDPOINT, status_code: statusCode }, durationSeconds);
+      metrics.failures.inc({ target_service: TARGET, endpoint, status_code: statusCode });
+      metrics.duration.observe({ target_service: TARGET, endpoint, status_code: statusCode }, durationSeconds);
 
       logger?.warn({ err }, 'settlement-client: settlement-engine request failed');
       throw new SettlementEngineUnavailableError(
@@ -147,5 +182,21 @@ export function createSettlementClient(options: SettlementClientOptions): Settle
     }
   }
 
-  return { createSettlement };
+  return {
+    createSettlement(payload, incomingHeaders) {
+      return request('POST', '/api/settlements', '/api/settlements', { payload, incomingHeaders });
+    },
+    bulkSettlement(payload, incomingHeaders) {
+      return request('POST', '/api/settlements/bulk', '/api/settlements/bulk', { payload, incomingHeaders });
+    },
+    retrySettlement(id, incomingHeaders) {
+      return request('POST', `/api/settlements/${encodeURIComponent(id)}/retry`, '/api/settlements/:id/retry', { incomingHeaders });
+    },
+    getBatchStatus(batchId, incomingHeaders) {
+      return request('GET', `/api/settlements/batch/${encodeURIComponent(batchId)}/status`, '/api/settlements/batch/:batchId/status', { incomingHeaders });
+    },
+    reconcile(query, incomingHeaders) {
+      return request('GET', '/api/settlements/reconcile', '/api/settlements/reconcile', { query, incomingHeaders });
+    },
+  };
 }
