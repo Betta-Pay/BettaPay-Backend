@@ -5,13 +5,53 @@ import Fastify from 'fastify';
 import fastifyJwt from '@fastify/jwt';
 import { Keypair } from '@stellar/stellar-sdk';
 import { OAuth2Client } from 'google-auth-library';
-import { CreateMerchantBody, AuthTokenBody, createErrorResponse, ErrorCodes } from '@bettapay/validation';
+import { CreateMerchantBody, AuthTokenBody, createErrorResponse, ErrorCodes, encryptField } from '@bettapay/validation';
+import { createTestApp } from './test-utils.js';
 
 const VALID_STELLAR_PUBLIC_KEY = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
 const OTHER_STELLAR_PUBLIC_KEY = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
 
 function hashSecret(secret: string): string {
   return crypto.createHash('sha256').update(secret).digest('hex');
+}
+
+function createFakeRedis() {
+  const values = new Map<string, string>();
+  const sortedSets = new Map<string, string[]>();
+  return {
+    async get(key: string) { return values.get(key) ?? null; },
+    async incrby(key: string, delta: number) {
+      const next = Number(values.get(key) ?? '0') + delta;
+      values.set(key, String(next));
+      return next;
+    },
+    async expire() { return 1; },
+    async set(key: string, value: string, ...args: Array<string | number>) {
+      if (args.includes('NX') && values.has(key)) return null;
+      values.set(key, value);
+      return 'OK';
+    },
+    async del(key: string) { return values.delete(key) ? 1 : 0; },
+    async exists(key: string) { return values.has(key) ? 1 : 0; },
+    async zadd(key: string, _score: number, member: string) {
+      const members = sortedSets.get(key) ?? [];
+      if (!members.includes(member)) members.push(member);
+      sortedSets.set(key, members);
+      return 1;
+    },
+    async zcard(key: string) { return sortedSets.get(key)?.length ?? 0; },
+    async zrange(key: string, start: number, stop: number) {
+      const members = sortedSets.get(key) ?? [];
+      return members.slice(start, stop < 0 ? undefined : stop + 1);
+    },
+    async zrem(key: string, ...members: string[]) {
+      const current = sortedSets.get(key) ?? [];
+      sortedSets.set(key, current.filter((member) => !members.includes(member)));
+      return 1;
+    },
+    async quit() { return 'OK'; },
+    disconnect() {},
+  };
 }
 
 interface BuildAppOptions {
@@ -393,6 +433,40 @@ test('regression test: arbitrary secrets can no longer obtain a JWT', async (t) 
     await app.close();
     t.end();
   }
+});
+
+test('gateway /api/auth/token issues JWTs for encrypted merchant secrets', async (t) => {
+  const secret = 'merchant-secret-for-runtime-route';
+  const { app } = await createTestApp({
+    redis: createFakeRedis() as any,
+    domainEventsQueue: { add: async () => ({}) },
+  }, {
+    merchants: [{
+      id: VALID_STELLAR_PUBLIC_KEY,
+      ownerId: 'owner-runtime',
+      secretHash: encryptField(hashSecret(secret)),
+    }],
+  });
+
+  const valid = await app.inject({
+    method: 'POST',
+    url: '/api/auth/token',
+    payload: { merchantId: VALID_STELLAR_PUBLIC_KEY, secret },
+  });
+  const validBody = JSON.parse(valid.body);
+  const payload = validBody.token ? app.jwt.decode(validBody.token) as any : {};
+  t.equal(valid.statusCode, 200, 'valid encrypted secret authenticates');
+  t.equal(payload.merchantId, VALID_STELLAR_PUBLIC_KEY, 'token identifies the merchant');
+  t.equal(payload.ownerId, 'owner-runtime', 'token identifies the merchant owner');
+
+  const invalid = await app.inject({
+    method: 'POST',
+    url: '/api/auth/token',
+    payload: { merchantId: VALID_STELLAR_PUBLIC_KEY, secret: 'wrong-secret' },
+  });
+  t.equal(invalid.statusCode, 401, 'wrong secret is rejected');
+  await app.close();
+  t.end();
 });
 
 test('wallet auth challenge - success', async (t) => {

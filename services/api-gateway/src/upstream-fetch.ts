@@ -79,21 +79,32 @@ export function createDownstreamAbortSignal(
 ): { signal: AbortSignal; cleanup: () => void } {
   const deadlineMs = getDownstreamDeadlineMs(request, defaultTimeoutMs, maxTimeoutMs, minTimeoutMs);
   const controller = new AbortController();
+  const requestController = (request as FastifyRequest & {
+    __abortController?: AbortController;
+  }).__abortController;
+  const onTimeout = () => controller.abort();
+  requestController?.signal.addEventListener('abort', onTimeout, { once: true });
+
+  let timer: NodeJS.Timeout | undefined;
+  const cleanup = () => {
+    if (timer) clearTimeout(timer);
+    requestController?.signal.removeEventListener('abort', onTimeout);
+  };
 
   if (deadlineMs <= 0) {
     logger.warn({ targetUrl, deadlineMs }, 'Downstream call aborted due to timeout');
     controller.abort();
-    return { signal: controller.signal, cleanup: () => undefined };
+    return { signal: controller.signal, cleanup };
   }
 
-  const timer = setTimeout(() => {
+  timer = setTimeout(() => {
     logger.warn({ targetUrl, deadlineMs }, 'Downstream call aborted due to timeout');
     controller.abort();
   }, deadlineMs);
 
   return {
     signal: controller.signal,
-    cleanup: () => clearTimeout(timer),
+    cleanup,
   };
 }
 
@@ -288,6 +299,15 @@ export function validateUpstreamUrl(urlString: string): URL {
   return parsed;
 }
 
+export interface FetchUpstreamOptions {
+  /**
+   * Set for calls to trusted, operator-configured service base URLs
+   * (e.g. FX_ENGINE_URL) which may legitimately resolve to localhost or
+   * private VPC addresses. Skips the public-webhook SSRF host check.
+   */
+  trusted?: boolean;
+}
+
 export async function fetchUpstream(
   request: FastifyRequest,
   url: string,
@@ -296,8 +316,11 @@ export async function fetchUpstream(
   defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   maxTimeoutMs = MAX_REQUEST_TIMEOUT_MS,
   minTimeoutMs = MIN_REQUEST_TIMEOUT_MS,
+  options?: FetchUpstreamOptions,
 ): Promise<Response> {
-  validateUpstreamUrl(url);
+  if (!options?.trusted) {
+    validateUpstreamUrl(url);
+  }
 
   const { signal, cleanup } = createDownstreamAbortSignal(
     request,

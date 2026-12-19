@@ -6,11 +6,12 @@ const errorRate = new Rate('errors');
 const latencyTrend = new Trend('latency');
 
 const BASE_URL = __ENV.GATEWAY_URL || 'http://localhost:3000';
-const MERCHANT_ID = __ENV.MERCHANT_ID || 'test-merchant';
+const MERCHANT_ID = __ENV.MERCHANT_ID || 'GCFDDJLNBB7YVSMGAMPV5W7NQCWB6BF6EBA7GHVXMAGYGRZ6VH7R5YRQ';
 const JWT_TOKEN = __ENV.JWT_TOKEN || '';
 
 const headers = {
   'Content-Type': 'application/json',
+  'x-csrf-check': '1',
   ...(JWT_TOKEN ? { Authorization: `Bearer ${JWT_TOKEN}` } : {}),
 };
 
@@ -27,16 +28,17 @@ export const options = {
 function createSettlementPayload() {
   return JSON.stringify({
     merchantId: MERCHANT_ID,
-    items: [
-      { amount: (Math.random() * 50 + 0.01).toFixed(2), asset: 'USDC' },
-    ],
+    amount: (Math.random() * 50 + 0.01).toFixed(2),
+    asset: 'USDC',
   });
 }
 
 export default function () {
   const payload = createSettlementPayload();
   const start = Date.now();
-  const res = http.post(`${BASE_URL}/api/settlements`, payload, { headers });
+  const res = http.post(`${BASE_URL}/api/settlements`, payload, {
+    headers: { ...headers, 'Idempotency-Key': `k6-settlement-${Date.now()}-${Math.random()}` },
+  });
   const dur = Date.now() - start;
   latencyTrend.add(dur);
 

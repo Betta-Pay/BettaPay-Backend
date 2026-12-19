@@ -168,6 +168,37 @@ test('redactPiiFromDetails preserves non-PII field messages', () => {
   assert.strictEqual(result[0].message, 'Must be a positive number');
 });
 
+// ── #1260: idempotencyKey (and similarly-shaped benign fields) must not
+// be swept up by the "key"/"token" secret patterns ─────────────────────────
+
+test('redactPiiFromDetails preserves idempotencyKey validation error messages', () => {
+  const details = [{ path: ['idempotencyKey'], message: 'idempotencyKey must be a valid UUID' }];
+  const result = redactPiiFromDetails(details) as any;
+  assert.strictEqual(result[0].message, 'idempotencyKey must be a valid UUID');
+});
+
+test('redactPiiFromDetails preserves accessToken/idempotencyToken-shaped field messages', () => {
+  for (const field of ['accessToken', 'idempotencyToken', 'refreshToken']) {
+    const details = [{ path: [field], message: `${field} is required` }];
+    const result = redactPiiFromDetails(details) as any;
+    assert.strictEqual(result[0].message, `${field} is required`, `${field} must not be redacted`);
+  }
+});
+
+test('redactPiiFromDetails redacts a field literally named token', () => {
+  const details = [{ path: ['token'], message: 'abc123 is invalid' }];
+  const result = redactPiiFromDetails(details) as any;
+  assert.strictEqual(result[0].message, '[REDACTED]');
+});
+
+test('redactPiiFromDetails redacts apiKey, privateKey, and password field messages', () => {
+  for (const field of ['apiKey', 'privateKey', 'password']) {
+    const details = [{ path: [field], message: `${field} value is invalid` }];
+    const result = redactPiiFromDetails(details) as any;
+    assert.strictEqual(result[0].message, '[REDACTED]', `${field} must still be redacted`);
+  }
+});
+
 test('redactPiiFromDetails preserves error structure', () => {
   const details = [
     { path: ['email'], message: 'user@example.com is invalid' },

@@ -4,6 +4,11 @@ import { randomUUID } from 'crypto';
 import { FastifyRequest } from 'fastify';
 import { resolveAllowedOrigins } from './cors.js';
 import { createValidationContext } from './envAwareSchema.js';
+import {
+  validateStellarContractId,
+  validateStellarPublicKey,
+  validateStellarSecretKey,
+} from '@bettapay/stellar-utils';
 
 export * from './schemas.js';
 export * from './currency.js';
@@ -44,6 +49,7 @@ export const ErrorCodes = {
   UNAUTHORIZED: "UNAUTHORIZED",
   FORBIDDEN: "FORBIDDEN",
   NOT_FOUND: "NOT_FOUND",
+  CONFLICT: "CONFLICT",
   VALIDATION_ERROR: "VALIDATION_ERROR",
   INVALID_REQUEST: "INVALID_REQUEST",
   RATE_LIMITED: "RATE_LIMITED",
@@ -217,7 +223,9 @@ export const EnvSchema = z
       .string()
       .min(32, "ADMIN_API_KEY must be at least 32 characters")
       .optional(),
-    GOOGLE_CLIENT_ID: z.string().min(1, "GOOGLE_CLIENT_ID is required"),
+    // Optional: when unset, the gateway disables Google OAuth and returns 503
+    // from the Google login route. Other services never read this value.
+    GOOGLE_CLIENT_ID: z.string().min(1).optional(),
 
     // Google OAuth — optional comma-separated list of allowed email domains.
     // When set, only emails from these domains can authenticate.
@@ -355,8 +363,15 @@ export const EnvSchema = z
       .string()
       .url()
       .default(
-        "https://api.coingecko.com/api/v3/simple/price?ids=usd-coin,tether-eurt&vs_currencies=ngn",
+        "https://api.coingecko.com/api/v3/simple/price?ids=usd-coin,tether-eurt,stellar&vs_currencies=ngn",
       ),
+    BACKUP_RATES_API_URL: z
+      .string()
+      .url()
+      .optional(),
+    BACKUP_RATES_API_KEY: z
+      .string()
+      .optional(),
     RATES_REFRESH_INTERVAL_MS: z
       .string()
       .transform((s) => parseInt(s, 10))
@@ -573,6 +588,34 @@ export const EnvSchema = z
     }
 
     if (data.NODE_ENV === "production") {
+      // #1252 — Reject placeholder or malformed Stellar strkeys in production.
+      // Contract IDs must be C... contract strkeys, ADMIN_ADDRESS a G...
+      // account strkey, and ADMIN_SECRET an S... secret strkey; each is a
+      // fixed prefix followed by 55 base32 chars (A-Z, 2-7).
+      const strkeyChecks: Array<{
+        field:
+          | "SETTLEMENT_CONTRACT_ID"
+          | "GOVERNANCE_CONTRACT_ID"
+          | "ADMIN_ADDRESS"
+          | "ADMIN_SECRET";
+        re: RegExp;
+        prefix: string;
+      }> = [
+        { field: "SETTLEMENT_CONTRACT_ID", re: /^C[A-Z2-7]{55}$/, prefix: "C" },
+        { field: "GOVERNANCE_CONTRACT_ID", re: /^C[A-Z2-7]{55}$/, prefix: "C" },
+        { field: "ADMIN_ADDRESS", re: /^G[A-Z2-7]{55}$/, prefix: "G" },
+        { field: "ADMIN_SECRET", re: /^S[A-Z2-7]{55}$/, prefix: "S" },
+      ];
+      for (const { field, re, prefix } of strkeyChecks) {
+        if (!re.test(data[field])) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `${field} must be a valid Stellar strkey starting with '${prefix}'`,
+            path: [field],
+          });
+        }
+      }
+
       const secret = data.JWT_SECRET;
       if (!secret) {
         ctx.addIssue({
@@ -636,6 +679,83 @@ export const EnvSchema = z
           path: ["JWT_SECRET"],
         });
       }
+
+      // #1253: JWT_SECRET already rejected its own .env.example placeholder
+      // above, but FIELD_ENCRYPTION_KEY and INTER_SERVICE_SECRET accepted
+      // theirs unchanged. ADMIN_API_KEY has no known .env.example default
+      // (it's optional, with none committed), so it is checked the same
+      // way for defense in depth, but only when a value is actually set.
+      const DEV_PLACEHOLDER_SECRETS = [
+        "change-me-to-a-long-random-encryption-key-before-prod",
+        "dev-inter-service-secret-min-16-chars",
+      ];
+      const DEV_PLACEHOLDER_SUBSTRINGS = [
+        "change-me",
+        "please-change",
+        "development",
+        "dev-",
+      ];
+      const rejectIfDevPlaceholder = (
+        value: string | undefined,
+        fieldName: "FIELD_ENCRYPTION_KEY" | "INTER_SERVICE_SECRET" | "ADMIN_API_KEY",
+      ) => {
+        if (!value) return;
+        if (DEV_PLACEHOLDER_SECRETS.includes(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `${fieldName} cannot be a default development value in production`,
+            path: [fieldName],
+          });
+          return;
+        }
+        const lowerValue = value.toLowerCase();
+        if (DEV_PLACEHOLDER_SUBSTRINGS.some((kw) => lowerValue.includes(kw))) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `${fieldName} cannot contain development placeholders (e.g., 'change-me', 'please-change', 'development', 'dev-')`,
+            path: [fieldName],
+          });
+        }
+      };
+      rejectIfDevPlaceholder(data.FIELD_ENCRYPTION_KEY, "FIELD_ENCRYPTION_KEY");
+      rejectIfDevPlaceholder(data.INTER_SERVICE_SECRET, "INTER_SERVICE_SECRET");
+      rejectIfDevPlaceholder(data.ADMIN_API_KEY, "ADMIN_API_KEY");
+
+      // #1252: min(1) alone lets a placeholder like "GA_TEST" pass. Reject
+      // anything that isn't a well-formed Stellar strkey of the expected
+      // kind before a service ever starts in production.
+      if (!validateStellarContractId(data.SETTLEMENT_CONTRACT_ID)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "SETTLEMENT_CONTRACT_ID must be a valid Soroban contract strkey (C...) in production",
+          path: ["SETTLEMENT_CONTRACT_ID"],
+        });
+      }
+      if (!validateStellarContractId(data.GOVERNANCE_CONTRACT_ID)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "GOVERNANCE_CONTRACT_ID must be a valid Soroban contract strkey (C...) in production",
+          path: ["GOVERNANCE_CONTRACT_ID"],
+        });
+      }
+      if (!validateStellarPublicKey(data.ADMIN_ADDRESS)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "ADMIN_ADDRESS must be a valid Stellar Ed25519 public key (G...) in production",
+          path: ["ADMIN_ADDRESS"],
+        });
+      }
+      if (!validateStellarSecretKey(data.ADMIN_SECRET)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "ADMIN_SECRET must be a valid Stellar Ed25519 secret seed (S...) in production",
+          path: ["ADMIN_SECRET"],
+        });
+      }
     }
   })
   .refine((data) => data.QUOTE_MIN_AGE_MS < data.QUOTE_MAX_LIFETIME_MS, {
@@ -673,7 +793,18 @@ function formatEnvIssue(
   return `  ${path}: ${issue.message}${detail}`;
 }
 
-export function validateEnv(env: Record<string, unknown>): Env {
+// Which service is validating its environment. Defaults to api-gateway so
+// existing callers retain the gateway's normal validation behavior.
+export type ServiceName = "api-gateway" | "fx-engine" | "settlement-engine" | "indexer";
+
+const SERVICE_SPECIFIC_REQUIRED_KEYS: Record<ServiceName, readonly (keyof Env)[]> = {
+  "api-gateway": [],
+  "fx-engine": [],
+  "settlement-engine": [],
+  indexer: [],
+};
+
+export function validateEnv(env: Record<string, unknown>, service: ServiceName = "api-gateway"): Env {
   const { origins, error: originsError } = resolveAllowedOrigins(env);
   if (originsError) {
     throw new Error(
@@ -683,6 +814,18 @@ export function validateEnv(env: Record<string, unknown>): Env {
 
   try {
     const parsed = EnvSchema.parse(env);
+
+    const missingServiceKeys = SERVICE_SPECIFIC_REQUIRED_KEYS[service].filter((key) => {
+      const value = parsed[key as keyof typeof parsed];
+      return value === undefined || value === "";
+    });
+    if (missingServiceKeys.length > 0) {
+      throw new Error(
+        `\n[BettaPay] Invalid or missing environment variables:\n${missingServiceKeys
+          .map((key) => `  ${String(key)}: is required for ${service}`)
+          .join("\n")}\n`,
+      );
+    }
 
     const contractIds = (parsed.CONTRACT_IDS ?? parsed.SETTLEMENT_CONTRACT_ID)
       .split(",")
@@ -762,9 +905,10 @@ export function reportValidationConfigIssue(
 export function validateEnvOrExit(
   env: Record<string, unknown>,
   log?: { error(obj: unknown, msg: string): void },
+  service?: ServiceName,
 ): Env {
   try {
-    return validateEnv(env);
+    return validateEnv(env, service);
   } catch (error) {
     reportValidationConfigIssue(
       error instanceof Error ? error.message : String(error),

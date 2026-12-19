@@ -137,7 +137,7 @@ Set in the dashboard for every service that declares them:
 4. Deploy services; confirm gateway health:
    - `GET /api/health`
    - `GET /api/health/all` (aggregated downstream status)
-5. Run Prisma migrations against production (`npx prisma migrate deploy`) if not covered by a pre-deploy command.
+5. `prisma migrate deploy` runs automatically as api-gateway's `preDeployCommand` (see `render.yaml`); no manual step needed. Confirm it succeeded in the deploy logs — a failed migration there blocks that deploy.
 6. Smoke-test a merchant/payment path from the frontend origin listed in `ALLOWED_ORIGINS`.
 
 ---

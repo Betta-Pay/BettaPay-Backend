@@ -66,8 +66,11 @@
 
 import { Queue, Worker, type ConnectionOptions, type WorkerOptions, type QueueOptions } from 'bullmq';
 import crypto from 'crypto';
+import dns from 'node:dns';
+import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import client from 'prom-client';
+import { isPrivateOrRestrictedIp, stripIpv6Brackets } from '@bettapay/validation';
 
 /**
  * Prometheus histogram recording webhook delivery duration in seconds (#897).
@@ -89,6 +92,8 @@ export const webhookDeliveryDurationSeconds: client.Histogram<string> =
 export interface WebhookJobData {
   /** Stable, deterministic identifier for the source event. */
   eventId?: string;
+  /** Optional webhook subscription identifier for re-fetching credentials on replay. */
+  subscriptionId?: string;
   /** Distributed trace id for correlating webhook delivery across services. */
   traceId?: string;
   /** The HTTPS (or HTTP in dev) URL to POST to. */
@@ -106,7 +111,8 @@ export interface WebhookJobData {
    *
    * Because these live on `WebhookJobData`, BullMQ persists them as part of
    * the job — the same headers are replayed on every retry attempt, not just
-   * the first.  `Content-Type` and `X-BettaPay-Signature` are reserved and
+   * the first.  `Content-Type`, `X-BettaPay-Signature`, `Host` and
+   * `Content-Length` are reserved and
    * cannot be overridden this way (checked case-insensitively) so a
    * misconfigured or malicious header set can't spoof the HMAC signature or
    * change how the body is interpreted.
@@ -114,8 +120,17 @@ export interface WebhookJobData {
   headers?: Record<string, string>;
 }
 
-/** Header names the worker always controls; custom headers cannot override them. */
-const RESERVED_HEADER_NAMES = new Set(['content-type', 'x-bettapay-signature']);
+/**
+ * Header names the worker always controls; custom headers cannot override them.
+ * `host` and `content-length` are transport-level — letting a merchant set them
+ * would corrupt or misroute the outbound request (#1093).
+ */
+const RESERVED_HEADER_NAMES = new Set(['content-type', 'x-bettapay-signature', 'host', 'content-length']);
+
+/** True if `name` is a reserved header that custom webhook headers may not set (case-insensitive). */
+export function isReservedHeaderName(name: string): boolean {
+  return RESERVED_HEADER_NAMES.has(name.toLowerCase());
+}
 
 /** Subset of a logger that the worker uses for structured output. */
 export interface WebhookLogger {
@@ -144,6 +159,8 @@ export interface WebhookQueueOptions {
 /** Minimal Redis client interface for webhook deduplication. */
 export interface DedupRedis {
   set(key: string, value: string, mode: string, duration: string, flag: string): Promise<'OK' | null>;
+  get(key: string): Promise<string | null>;
+  del(key: string): Promise<number>;
 }
 
 /** Options accepted by createWebhookWorker. */
@@ -160,9 +177,16 @@ export interface WebhookWorkerOptions {
   logger?: WebhookLogger;
   /** Injectable fetch implementation — used by tests to avoid real HTTP. */
   fetchImpl?: typeof fetch;
+  /** Injectable DNS resolver for delivery-time IP revalidation (#1261) —
+   *  used by tests to avoid real DNS lookups. Defaults to
+   *  `dns.promises.lookup(hostname, { all: true })`. */
+  dnsResolve?: (hostname: string) => Promise<{ address: string }[]>;
   /** Optional Redis client for webhook deduplication.  When set together with
-   *  an eventId on the job, the worker performs a SET NX with 1-hour TTL
-   *  before dispatch.  If the key already exists the delivery is skipped. */
+   *  an eventId on the job, the worker takes a short-lived in-flight lock
+   *  (`webhook_inflight:{eventId}`) before dispatch and skips the delivery if
+   *  the lock is held or `webhook_sent:{eventId}` already exists.  The
+   *  `webhook_sent` marker (1-hour TTL) is only written after the merchant
+   *  endpoint returns 2xx, so failed attempts remain retryable (#1092). */
   redis?: DedupRedis;
   /** Optional dead-letter queue or archive queue to route permanently failed jobs. */
   deadLetterQueue?: Queue<WebhookJobData> | { add: (name: string, data: WebhookJobData) => Promise<unknown> };
@@ -179,6 +203,7 @@ export const WEBHOOK_DEFAULTS = {
   timeoutMs: 5_000,
   removeOnCompleteCount: 100,
   removeOnFailCount: 500,
+  sentTtlMs: 3_600_000,
 } as const;
 
 /**
@@ -218,6 +243,7 @@ export function resolveWebhookConcurrency(defaultValue = WEBHOOK_DEFAULTS.concur
  *  - no insignificant whitespace is emitted
  *  - array element order is preserved (arrays are ordered by definition)
  *  - strings/numbers/booleans/null serialize exactly as JSON.stringify does
+ *  - Date instances serialize as ISO-8601 strings (as JSON.stringify does)
  *
  * Semantically identical payloads therefore always produce byte-identical
  * output, so signer and verifier can always agree on the exact string the
@@ -233,6 +259,12 @@ export function canonicalize(value: unknown): string {
 
 function serializeCanonical(value: unknown): string {
   if (value === null) return 'null';
+  // Dates have no own enumerable keys, so without this they would collapse to
+  // '{}' and silently drop timestamps from signed payloads (#1094). Mirror
+  // JSON.stringify: ISO-8601 string, or null for an invalid date.
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? 'null' : JSON.stringify(value.toISOString());
+  }
   if (Array.isArray(value)) {
     return `[${value.map((v) => serializeCanonical(isJsonValue(v) ? v : null)).join(',')}]`;
   }
@@ -283,8 +315,9 @@ export function signPayload(body: string, secret: string): string {
 /** Options accepted by verifySignature. */
 export interface VerifySignatureOptions {
   /**
-   * Reject signatures whose embedded timestamp is older than this many
-   * seconds.  Recommended: 300 (5 minutes) to prevent replay attacks.
+   * Reject signatures whose embedded timestamp is more than this many seconds
+   * away from now — in either direction, so far-future timestamps can't be
+   * used to outlive the replay window (#1093).  Recommended: 300 (5 minutes).
    */
   maxAgeSeconds?: number;
   /** Current unix time in seconds — injectable for deterministic tests. */
@@ -321,7 +354,7 @@ export function verifySignature(
 
   if (opts.maxAgeSeconds !== undefined) {
     const now = opts.now ?? Math.floor(Date.now() / 1000);
-    if (!Number.isFinite(timestamp) || now - timestamp > opts.maxAgeSeconds) return false;
+    if (!Number.isFinite(timestamp) || Math.abs(now - timestamp) > opts.maxAgeSeconds) return false;
   }
 
   const expected = crypto.createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
@@ -370,6 +403,73 @@ export function createWebhookQueue(
 // ── Factory: Worker ───────────────────────────────────────────────────────────
 
 /**
+ * True for redirect responses.  With `redirect: 'manual'` Node's fetch
+ * surfaces the raw 3xx, while spec-compliant browser-style implementations
+ * return an opaque `opaqueredirect` response with status 0.
+ */
+function isRedirect(response: Response): boolean {
+  return (response.status >= 300 && response.status < 400) || response.type === 'opaqueredirect';
+}
+
+/** Best-effort release of the in-flight lock; it expires on its own if this fails. */
+async function releaseInflightLock(redis: DedupRedis, key: string, logger?: WebhookLogger): Promise<void> {
+  try {
+    await redis.del(key);
+  } catch (err) {
+    logger?.warn(
+      { key, err: err instanceof Error ? err.message : String(err) },
+      '[webhook-delivery] Failed to release in-flight lock — it will expire via TTL',
+    );
+  }
+}
+
+/**
+ * Issue #1261: re-validates the target's resolved IP address immediately
+ * before each delivery attempt connects, not just once at webhook
+ * registration time (`validateWebhookTestTarget`, #900).
+ *
+ * A URL can pass registration-time validation when its hostname resolves
+ * to a public IP, then have its DNS record repointed at a private/
+ * loopback/metadata address before a later delivery attempt (the first
+ * attempt, or any BullMQ retry, which can run minutes to hours later) —
+ * classic TOCTOU DNS rebinding. Re-resolving and re-checking right before
+ * the HTTP call shrinks that window from "the whole registration-to-
+ * delivery lifetime" to "the gap between this check and `fetchImpl`'s own
+ * connect", which is as close to true IP pinning as is achievable without
+ * replacing the Fetch API this module (and its existing tests) is built
+ * around with a lower-level HTTP client that exposes a `lookup` override.
+ *
+ * Fails closed: any resolution failure, or any resolved address being
+ * private/restricted, throws — caught by the same retry logic already
+ * wrapping the delivery attempt below.
+ */
+async function assertDeliveryTargetIsSafe(
+  urlString: string,
+  dnsResolve: (hostname: string) => Promise<{ address: string }[]>,
+): Promise<void> {
+  const url = new URL(urlString);
+  const hostname = stripIpv6Brackets(url.hostname);
+
+  if (net.isIP(hostname)) {
+    if (isPrivateOrRestrictedIp(hostname)) {
+      throw new Error(
+        `[webhook-delivery] Refusing delivery to private/restricted IP literal: ${hostname}`,
+      );
+    }
+    return;
+  }
+
+  const records = await dnsResolve(hostname);
+  for (const { address } of records) {
+    if (isPrivateOrRestrictedIp(address)) {
+      throw new Error(
+        `[webhook-delivery] Refusing delivery: ${hostname} resolved to private/restricted IP ${address} (possible DNS rebinding)`,
+      );
+    }
+  }
+}
+
+/**
  * Creates a BullMQ Worker that processes webhook delivery jobs.
  *
  * Each job attempt POSTs `event` as JSON to `url` with a bounded timeout.
@@ -390,6 +490,7 @@ export function createWebhookWorker(
     concurrency = resolveWebhookConcurrency(), // Env-driven default (#516)
     logger,
     fetchImpl = fetch,
+    dnsResolve = (hostname: string) => dns.promises.lookup(hostname, { all: true }),
     workerOptions = {},
   } = opts;
 
@@ -402,14 +503,36 @@ export function createWebhookWorker(
       const attempt = job.attemptsMade + 1; // attemptsMade is 0-indexed
 
       // ── Deduplication check ─────────────────────────────────────────────
-      if (redisClient && eventId) {
+      // The `webhook_sent` marker is only written once the merchant endpoint
+      // has acknowledged the delivery with a 2xx (#1092).  Writing it before
+      // the HTTP call left a false "sent" state behind whenever the request
+      // failed, so every BullMQ retry was silently skipped as a duplicate.
+      //
+      // Concurrent duplicates are still prevented by a short-lived in-flight
+      // lock taken *before* reading the sent marker: whichever worker holds the
+      // lock either finishes (and marks sent before releasing) or fails (and
+      // releases without marking), so a second worker can never slip in
+      // between the delivery and the marker write.
+      const dedupKeys = redisClient && eventId
+        ? { sent: `webhook_sent:${eventId}`, inflight: `webhook_inflight:${eventId}` }
+        : null;
+
+      if (redisClient && dedupKeys) {
         try {
-          const dedupKey = `webhook_sent:${eventId}`;
-          const claimed = await redisClient.set(dedupKey, '1', 'PX', '3600000', 'NX');
-          if (claimed === null) {
+          // Lock TTL outlives one attempt so a crashed worker can't wedge the event.
+          const locked = await redisClient.set(dedupKeys.inflight, '1', 'PX', String(timeoutMs + 1_000), 'NX');
+          if (locked === null) {
             logger?.warn(
               { url, jobId: job.id, eventId, traceId: job.data.traceId },
-              '[webhook-delivery] Duplicate webhook detected — skipping delivery',
+              '[webhook-delivery] Duplicate webhook detected (delivery in flight) — skipping delivery',
+            );
+            return;
+          }
+          if ((await redisClient.get(dedupKeys.sent)) !== null) {
+            await releaseInflightLock(redisClient, dedupKeys.inflight, logger);
+            logger?.warn(
+              { url, jobId: job.id, eventId, traceId: job.data.traceId },
+              '[webhook-delivery] Duplicate webhook detected (already sent) — skipping delivery',
             );
             return;
           }
@@ -434,7 +557,7 @@ export function createWebhookWorker(
       // BullMQ persists across retries.  Reserved names are dropped here so
       // they can't shadow the Content-Type / signature headers set below.
       for (const [key, value] of Object.entries(customHeaders ?? {})) {
-        if (RESERVED_HEADER_NAMES.has(key.toLowerCase())) continue;
+        if (isReservedHeaderName(key)) continue;
         headers[key] = value;
       }
 
@@ -450,14 +573,34 @@ export function createWebhookWorker(
       let observed = false;
 
       try {
+        // #1261: re-check the resolved IP immediately before connecting —
+        // see assertDeliveryTargetIsSafe's own doc comment for why this is
+        // "as close to IP pinning as achievable here" rather than a literal
+        // pin.
+        await assertDeliveryTargetIsSafe(url, dnsResolve);
+
         const response = await fetchImpl(url, {
           method: 'POST',
           headers,
           body,
           signal: controller.signal,
+          // Never follow redirects: a merchant URL that passed SSRF validation
+          // could otherwise 3xx the worker onto an internal endpoint (#1092).
+          redirect: 'manual',
         });
 
         const durationSeconds = (performance.now() - start) / 1000;
+
+        if (isRedirect(response)) {
+          webhookDeliveryDurationSeconds.observe(
+            { status: 'failed', attempt: String(attempt) },
+            durationSeconds,
+          );
+          observed = true;
+          throw new Error(
+            `[webhook-delivery] Redirect (HTTP ${response.status}) from ${url} refused — job ${job.id} attempt ${attempt}`,
+          );
+        }
 
         if (!response.ok) {
           webhookDeliveryDurationSeconds.observe(
@@ -478,6 +621,19 @@ export function createWebhookWorker(
         observed = true;
 
         logger?.info({ url, jobId: job.id, attempt, status: response.status, eventId, traceId: job.data.traceId }, '[webhook-delivery] Webhook delivered');
+
+        if (redisClient && dedupKeys) {
+          try {
+            await redisClient.set(dedupKeys.sent, '1', 'PX', String(WEBHOOK_DEFAULTS.sentTtlMs), 'NX');
+          } catch (err) {
+            // The merchant already has the webhook — throwing here would make
+            // BullMQ redeliver it, so log and accept the success.
+            logger?.error(
+              { url, jobId: job.id, eventId, traceId: job.data.traceId, err: err instanceof Error ? err.message : String(err) },
+              '[webhook-delivery] Delivered but failed to record webhook_sent marker',
+            );
+          }
+        }
       } catch (err) {
         if (!observed) {
           const durationSeconds = (performance.now() - start) / 1000;
@@ -499,6 +655,9 @@ export function createWebhookWorker(
         if (!controller.signal.aborted) {
           controller.abort();
         }
+        if (redisClient && dedupKeys) {
+          await releaseInflightLock(redisClient, dedupKeys.inflight, logger);
+        }
       }
     },
     {
@@ -513,7 +672,8 @@ export function createWebhookWorker(
     worker.on('failed', async (job: any, err: any) => {
       if (job && job.attemptsMade >= (job.opts?.attempts ?? WEBHOOK_DEFAULTS.attempts)) {
         try {
-          await dlq.add('dead-letter', job.data);
+          const { signingSecret: _redacted, ...safeJobData } = job.data ?? {};
+          await dlq.add('dead-letter', safeJobData);
           logger?.info(
             { jobId: job.id, eventId: job.data.eventId },
             '[webhook-delivery] Archived permanently failed job to dead-letter queue',

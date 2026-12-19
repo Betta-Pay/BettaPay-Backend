@@ -45,6 +45,7 @@ import {
   getPrismaLogLevels,
   setupPrismaQueryLogging,
   buildPrismaConnectionUrl,
+  applyReadReplicas,
   connectWithRetry,
   registerRequestId,
   createLoggerOptions,
@@ -63,6 +64,8 @@ import {
   createValidationContext,
   auditRouteAuthPolicy,
   installCrashHandlers,
+  GoogleAuthBody,
+  withIdempotency,
 } from "@bettapay/validation";
 import * as promClient from "prom-client";
 import {
@@ -73,6 +76,7 @@ import {
   rateLimitIdentityOf,
   type RateLimitRequestLike,
 } from "./rate-limit-key.js";
+import { checkDownstreamReadiness } from "./downstream-readiness.js";
 import { createFxClient } from "./clients/fx-client.js";
 import {
   createIndexerClient,
@@ -90,6 +94,7 @@ import {
 import {
   CreateMerchantBody,
   CreatePaymentBody,
+  StellarAddressSchema,
   AMOUNT_PRECISION_ERROR,
   CreateSettlementBody,
   CreateSupportedAssetBody,
@@ -116,7 +121,10 @@ import {
   registerServiceAuth,
   createAdminApiKeyAuth,
   createAuditLogger,
+  getClientIp,
+  parseTrustedProxyCount,
   timingSafeStrEqual,
+  clearSharedRedisClients,
   type AuditLogRequestLike,
 } from "@bettapay/validation";
 import type { Merchant } from "@prisma/client";
@@ -126,7 +134,7 @@ import { PrismaClient, Prisma } from "@prisma/client";
 import pg from "pg";
 import helmet from "@fastify/helmet";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { fetchUpstream, UpstreamTimeoutError, SsrfRejectedError, validateUpstreamUrl } from "./upstream-fetch.js";
+import { fetchUpstream, UpstreamTimeoutError } from "./upstream-fetch.js";
 import {
   CONNECTION_TIMEOUT_MS,
   GATEWAY_TIMEOUT_CONFIG,
@@ -145,12 +153,15 @@ import {
 } from "./idempotency-key-cleanup-cron.js";
 import {
   createWebhookQueue,
+  createWebhookWorker,
   type WebhookJobData,
 } from "@bettapay/webhook-delivery";
 import { Queue } from "bullmq";
 import swagger from "@fastify/swagger";
 import { readServiceVersion } from "@bettapay/validation";
 import { MerchantCache, getCachedMerchant } from "@bettapay/validation";
+
+const googleOAuthClient = new OAuth2Client();
 
 declare module "fastify" {
   export interface FastifyInstance {
@@ -167,17 +178,52 @@ declare module "fastify" {
 // interface is generic, and merging a non-generic declaration into it is an
 // error.
 type AuthFailureMarkedRequest = FastifyRequest & { authFailed?: boolean };
+type ConcurrencyAcquiredRequest = FastifyRequest & {
+  __concurrencyAcquired?: boolean;
+};
 
 // #913 — payments listing bounds, named here so the route and its OpenAPI
 // schema cannot drift from the validation schema in @bettapay/validation.
 const PAYMENT_LIST_MAX_PAGE_SIZE = PAYMENTS_MAX_PAGE_SIZE;
 const PAYMENT_LIST_DEFAULT_PAGE_SIZE = PAYMENTS_DEFAULT_PAGE_SIZE;
 
+function isIso8601Date(value: string): boolean {
+  const datePart = value.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(datePart)) return false;
+  const parsedDate = new Date(`${datePart}T00:00:00.000Z`);
+  if (Number.isNaN(parsedDate.getTime())) return false;
+  if (parsedDate.toISOString().slice(0, 10) !== datePart) return false;
+  return (
+    value === datePart ||
+    (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(
+      value,
+    ) &&
+      !Number.isNaN(Date.parse(value)))
+  );
+}
+
+const AuditLogQuery = PaginationQuery.extend({
+  entityType: z.string().optional(),
+  action: z.string().optional(),
+  startDate: z
+    .string()
+    .refine(isIso8601Date, "Invalid ISO-8601 date")
+    .optional(),
+  endDate: z
+    .string()
+    .refine(isIso8601Date, "Invalid ISO-8601 date")
+    .optional(),
+}).refine(
+  ({ startDate, endDate }) =>
+    !startDate || !endDate || Date.parse(startDate) <= Date.parse(endDate),
+  { message: "startDate must not be after endDate" },
+);
+
 // OpenAPI/querystring schema for GET /api/payments. Kept as one object so the
 // route validator, the swagger document and the docs endpoint cannot drift.
-const PAYMENT_LIST_QUERY_SCHEMA = {
+export const PAYMENT_LIST_QUERY_SCHEMA = {
   type: "object",
-  additionalProperties: true,
+  additionalProperties: false,
   properties: {
     merchantId: {
       type: "string",
@@ -196,8 +242,18 @@ const PAYMENT_LIST_QUERY_SCHEMA = {
       type: "string",
       enum: ["initiated", "completed", "failed", "cancelled"],
     },
-    from: { type: "string", format: "date-time" },
-    to: { type: "string", format: "date-time" },
+    from: {
+      type: "string",
+      format: "date-time",
+      description:
+        "Inclusive lower bound on createdAt (ISO-8601, interpreted as UTC).",
+    },
+    to: {
+      type: "string",
+      format: "date-time",
+      description:
+        "Inclusive upper bound on createdAt (ISO-8601, interpreted as UTC).",
+    },
     includeEvents: {
       type: "boolean",
       default: false,
@@ -248,12 +304,55 @@ const PAYMENT_LIST_OPENAPI_PATH = {
   },
 };
 
-const IDEMPOTENCY_KEY_MAX_LEN = 255;
+export const IDEMPOTENCY_KEY_MAX_LEN = 255;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const IDEMPOTENCY_TTL_SECONDS = IDEMPOTENCY_TTL_MS / 1000;
+
+// #1259: payment-creation counterpart to settlement-engine's
+// computeSettlementPayloadHash — hashes the request fields that define a
+// payment, so the same Idempotency-Key reused with different parameters is
+// a 409 instead of a silent replay of an unrelated payment.
+function buildPaymentIdempotencyKey(merchantId: string, idempotencyKey: string): string {
+  return `${merchantId}:${idempotencyKey}`;
+}
+
+function computePaymentPayloadHash(fields: {
+  merchantId: string;
+  payerId?: string | null;
+  amount: string;
+  asset: string;
+  reference?: string | null;
+  convertTo?: string | null;
+}): string {
+  const canonical = JSON.stringify([
+    fields.merchantId,
+    fields.payerId ?? null,
+    fields.amount,
+    fields.asset,
+    fields.reference ?? null,
+    fields.convertTo ?? null,
+  ]);
+  return crypto.createHash("sha256").update(canonical).digest("hex");
+}
+
+/** Redis key holding the canonical payload hash for a payment idempotency key. */
+function paymentIdempotencyHashKey(scopedKey: string): string {
+  return `idempotency:hash:${scopedKey}`;
+}
 // Bulk-cancel summaries share the existing Redis idempotency store. The key is
 // deliberately namespaced so it cannot collide with payment/settlement keys.
 const BULK_CANCEL_IDEMPOTENCY_KEY_PREFIX = "idempotency:bulk-cancel:";
+const BULK_CANCEL_LOCK_PREFIX = "lock:bulk-cancel:";
+const BULK_CANCEL_LOCK_TTL_MS = 30_000;
+
+/** Lua script for atomic lock release — only deletes if the stored value matches. */
+const BULK_CANCEL_RELEASE_LOCK_SCRIPT = `
+  if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+  else
+    return 0
+  end
+`;
 
 // Caps decompressed request bodies. Fastify's own bodyLimit only sees the
 // compressed (on-the-wire) byte count, so a small gzip payload can otherwise
@@ -306,11 +405,60 @@ function createLimitedGunzipStream(maxBytes: number): {
   return { input: gunzip, output: limiter };
 }
 
-function readIdempotencyKey(request: FastifyRequest): string | null {
+export class IdempotencyKeyValidationError extends Error {
+  statusCode = 400;
+  code = ErrorCodes.VALIDATION_ERROR;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "IdempotencyKeyValidationError";
+  }
+}
+
+export function readIdempotencyKey(
+  request: FastifyRequest | { headers: Record<string, unknown>; raw?: { rawHeaders?: string[] } },
+): string | null {
   const raw = request.headers["idempotency-key"];
-  if (!raw) return null;
-  const key = Array.isArray(raw) ? raw[0] : raw;
-  return (key as string).trim() || null;
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (Array.isArray(raw)) {
+    throw new IdempotencyKeyValidationError(
+      "Idempotency-Key header must be a single string, multiple values are not allowed",
+    );
+  }
+  if (typeof raw !== "string") {
+    throw new IdempotencyKeyValidationError(
+      "Idempotency-Key header must be a single string, multiple values are not allowed",
+    );
+  }
+  // When duplicate headers are received in HTTP/1.1, Node joins them with commas.
+  // Also check rawHeaders if available on the underlying HTTP request.
+  const rawHeaders = (request as any).raw?.rawHeaders;
+  if (Array.isArray(rawHeaders)) {
+    let count = 0;
+    for (let i = 0; i < rawHeaders.length; i += 2) {
+      if (rawHeaders[i].toLowerCase() === "idempotency-key") {
+        count++;
+        if (count > 1) {
+          throw new IdempotencyKeyValidationError(
+            "Idempotency-Key header must be a single string, multiple values are not allowed",
+          );
+        }
+      }
+    }
+  }
+  if (raw.includes(",")) {
+    throw new IdempotencyKeyValidationError(
+      "Idempotency-Key header must be a single string, multiple values are not allowed",
+    );
+  }
+  const key = raw.trim();
+  if (!key) return null;
+  if (key.length > IDEMPOTENCY_KEY_MAX_LEN) {
+    throw new IdempotencyKeyValidationError(
+      `Idempotency-Key must not exceed ${IDEMPOTENCY_KEY_MAX_LEN} characters`,
+    );
+  }
+  return key;
 }
 
 // ── Conditional requests (#918) ──────────────────────────────────────────────
@@ -448,9 +596,8 @@ export function comparePaymentEvents(
 }
 
 // ── Route contracts ──────────────────────────────────────────────────────────
-// Exported so the tests can assert the published contract even though Fastify's
-// swagger plugin is registered without an await in this synchronous app factory
-// (a pre-existing limitation that leaves /api/docs/json empty).
+// Exported so the tests can assert the published OpenAPI contract for routes
+// whose schemas are declared here rather than inline.
 const ETAG_HEADER_DOC = {
   description:
     "Weak entity tag derived from the serialized deployments payload. Send " +
@@ -489,22 +636,7 @@ export const paymentsListRouteSchema = {
     "and `to` bounds filter on `createdAt`; both boundaries are " +
     "inclusive (createdAt >= from and createdAt <= to) and interpreted " +
     "as UTC instants. `from` must not be after `to`.",
-  querystring: {
-    type: "object",
-    additionalProperties: true,
-    properties: {
-      from: {
-        type: "string",
-        description:
-          "Inclusive lower bound on createdAt (ISO-8601, interpreted as UTC).",
-      },
-      to: {
-        type: "string",
-        description:
-          "Inclusive upper bound on createdAt (ISO-8601, interpreted as UTC).",
-      },
-    },
-  },
+  querystring: PAYMENT_LIST_QUERY_SCHEMA,
 };
 
 export const paymentEventsRouteSchema = {
@@ -513,12 +645,34 @@ export const paymentEventsRouteSchema = {
     "deterministically by ledger sequence, then indexed timestamp, then " +
     "event id. Only the owning merchant or an admin may read them; other " +
     "callers receive 404 so the endpoint does not reveal whether a " +
-    "payment id exists.",
+    "payment id exists. When the indexer is unavailable the response is a " +
+    "structured 503 with Retry-After — never a fabricated empty trail.",
   params: {
     type: "object",
     required: ["id"],
     properties: {
       id: { type: "string", description: "Payment id." },
+    },
+  },
+  querystring: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      page: {
+        type: "integer",
+        minimum: 1,
+        description: "Page number forwarded to the indexer.",
+      },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 100,
+        description: "Page size forwarded to the indexer. Maximum 100.",
+      },
+      cursor: {
+        type: "string",
+        description: "Opaque cursor forwarded to the indexer.",
+      },
     },
   },
 };
@@ -528,7 +682,7 @@ export const paymentEventsRouteSchema = {
 // (cors.ts, webhookSchema.ts) rather than being duplicated ad-hoc here.
 const { isProduction } = createValidationContext();
 
-const env = validateEnvOrExit(process.env);
+const env = validateEnvOrExit(process.env, undefined, "api-gateway");
 const updateMerchantSettingsBody = createUpdateMerchantSettingsBody(env.NODE_ENV);
 const PORT = Number(process.env.PORT ?? "3000");
 const startTime = Date.now();
@@ -562,6 +716,7 @@ const CLIENT_TIMEOUT_HEADER = "x-client-timeout-ms";
 // --- App Factory & Configuration Options ------------------------------------
 export interface AppOptions {
   prisma?: PrismaClient;
+  merchantCache?: MerchantCache;
   indexerClient?: ReturnType<typeof createIndexerClient>;
   settlementClient?: ReturnType<typeof createSettlementClient>;
   fxClient?: ReturnType<typeof createFxClient>;
@@ -594,7 +749,10 @@ export function getDefaultPrisma(): PrismaClient {
       connectionTimeoutMillis: env.DATABASE_POOL_TIMEOUT * 1000,
     });
     const adapter = new PrismaPg(sharedPgPool);
-    defaultPrisma = new PrismaClient({ adapter, log: getPrismaLogLevels() });
+    defaultPrisma = applyReadReplicas(
+      new PrismaClient({ adapter, log: getPrismaLogLevels() }),
+      env.DATABASE_READ_REPLICA_URL,
+    );
     startPrismaPoolMetricsCollector(
       sharedPgPool,
       promClient.register,
@@ -608,7 +766,7 @@ export function getDefaultPrisma(): PrismaClient {
 
 // Merchant cache: avoids repeated DB reads for the same merchant during
 // a single payment creation request (#740).
-const merchantCache = new MerchantCache();
+export const merchantCache = new MerchantCache();
 
 // Set by buildApp() when it creates the app's Redis client — shutdown()/start()
 // (defined after buildApp, at module scope) need it but don't have their own
@@ -744,8 +902,9 @@ export function normalizeAndValidateEmail(
   return { email: normalized, domain: domainPart };
 }
 
-export function buildApp(opts: AppOptions = {}) {
+export async function buildApp(opts: AppOptions = {}) {
   const fastify = Fastify({
+    trustProxy: parseTrustedProxyCount(String(env.TRUSTED_PROXY_COUNT)),
     logger:
       opts.logger !== undefined
         ? opts.logger
@@ -753,7 +912,16 @@ export function buildApp(opts: AppOptions = {}) {
     requestTimeout: REQUEST_TIMEOUT_MS,
     connectionTimeout: CONNECTION_TIMEOUT_MS,
     bodyLimit: 1_048_576,
+    ajv: {
+      customOptions: {
+        removeAdditional: false,
+      },
+    },
   });
+
+  // #386 — exponential backoff retry strategy
+  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
+  sharedRedis = redis;
 
   registerRequestId(fastify);
   registerErrorHandler(fastify);
@@ -806,6 +974,7 @@ export function buildApp(opts: AppOptions = {}) {
   });
 
   const prisma = opts.prisma ?? getDefaultPrisma();
+  const activeMerchantCache = opts.merchantCache ?? merchantCache;
   const indexerClient =
     opts.indexerClient ??
     createIndexerClient({
@@ -853,6 +1022,11 @@ export function buildApp(opts: AppOptions = {}) {
   fastify.addHook(
     "onRequest",
     async (request: FastifyRequest, reply: FastifyReply) => {
+      (request as FastifyRequest & { __startTime?: number }).__startTime =
+        Date.now();
+      const abortController = new AbortController();
+      (request as FastifyRequest & { __abortController?: AbortController })
+        .__abortController = abortController;
       const configured = GATEWAY_TIMEOUT_CONFIG.requestTimeoutMs;
       const requested = Number(request.headers[CLIENT_TIMEOUT_HEADER]);
       const limitMs =
@@ -860,7 +1034,10 @@ export function buildApp(opts: AppOptions = {}) {
           ? requested
           : configured;
       const timer = setTimeout(() => {
-        if (reply.sent) return;
+        if (reply.sent || reply.raw.headersSent || reply.raw.writableEnded) {
+          return;
+        }
+        abortController.abort();
         request.log.warn(
           { method: request.method, url: request.url, limitMs },
           "Request timed out",
@@ -924,7 +1101,7 @@ export function buildApp(opts: AppOptions = {}) {
     },
   });
 
-  fastify.register(swagger, {
+  await fastify.register(swagger, {
     openapi: {
       info: { title: "BettaPay API", version: SERVICE_VERSION },
       servers: [{ url: "http://localhost:3000" }],
@@ -939,13 +1116,6 @@ export function buildApp(opts: AppOptions = {}) {
     async (_req, reply) => {
       const doc = fastify.swagger() as {
         paths?: Record<string, unknown>;
-      };
-      // @fastify/swagger is registered after the routes in this synchronous
-      // builder, so its onRoute hook misses them. Merge the payment listing
-      // path explicitly rather than serving a docs document with no routes.
-      doc.paths = {
-        ...(doc.paths ?? {}),
-        "/api/payments": doc.paths?.["/api/payments"] ?? PAYMENT_LIST_OPENAPI_PATH,
       };
       return reply.send(doc);
     },
@@ -967,13 +1137,17 @@ export function buildApp(opts: AppOptions = {}) {
       rateLimitIdentityOf(request as RateLimitRequestLike, rateLimitVerify),
     );
 
-  // NOTE: this registration is retained only as the provider of the
-  // createRateLimit decorator used below. The plugin attaches its per-route
-  // enforcement via onRoute, which fires when routes are defined — but
-  // buildApp is synchronous and defines routes before the (unawaited) plugin
-  // executes, so the plugin's own hooks never attach to any route. Primary
-  // enforcement therefore happens explicitly in the hook below.
-  fastify.register(rateLimit, {
+  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
+  sharedRedis = redis;
+
+  // Rate-limit plugin backs `createRateLimit` and (via the shared Redis store)
+  // keeps counters consistent across replicas. `global: false` keeps the
+  // plugin's own per-route enforcement off so the merchant-aware hooks below
+  // remain the single increment point (Issue #559) — one counter per request.
+  await fastify.register(rateLimit, {
+    global: false,
+    redis,
+    skipOnError: true,
     max: GLOBAL_RATE_LIMIT_MAX,
     timeWindow: "1 minute",
     keyGenerator: merchantKeyGenerator,
@@ -993,22 +1167,27 @@ export function buildApp(opts: AppOptions = {}) {
     },
   });
 
-  // Primary rate-limit enforcement (see NOTE above). One checker per route,
-  // each with its own store, keyed by merchant (Issue #559). Like the
-  // plugin's global:true contract — and the onSend mirror below — every
-  // route is limited unless it opts out via `config: { rateLimit: false }`;
-  // routes without an explicit override use the global max. On success the
-  // request passes through (the mirror writes the X-RateLimit-* headers). On
-  // exhaustion we 429 here with the gateway error envelope and a Retry-After,
-  // mirroring the plugin's 429 header shape.
+  // Primary rate-limit enforcement. One checker per route, keyed by merchant
+  // (Issue #559). Like the plugin's global:true contract — and the onSend
+  // header writer below — every route is limited unless it opts out via
+  // `config: { rateLimit: false }`; routes without an explicit override use
+  // the global max. On success the request passes through and the result is
+  // stashed on the request so onSend can emit X-RateLimit-* headers without a
+  // second increment. On exhaustion we 429 here with the gateway error
+  // envelope and a Retry-After, mirroring the plugin's 429 header shape.
   const GLOBAL_LIMITER_KEY = {};
   const primaryLimiters = new WeakMap<
     object,
     (req: any) => Promise<{
       isExceeded?: boolean;
       max?: number;
+      remaining?: number;
       ttlInSeconds?: number;
     }>
+  >();
+  const rateLimitResults = new WeakMap<
+    object,
+    { max?: number; remaining?: number; ttlInSeconds?: number }
   >();
   fastify.addHook("onRequest", async (request: any, reply: any) => {
     if (isRateLimitDisabled()) return;
@@ -1032,12 +1211,18 @@ export function buildApp(opts: AppOptions = {}) {
       }) as (req: any) => Promise<{
         isExceeded?: boolean;
         max?: number;
+        remaining?: number;
         ttlInSeconds?: number;
       }>;
       primaryLimiters.set(limiterKey, checkPrimary);
     }
 
     const result = await checkPrimary(request);
+    rateLimitResults.set(request, {
+      max: result.max,
+      remaining: result.remaining,
+      ttlInSeconds: result.ttlInSeconds,
+    });
     if (result.isExceeded === true) {
       const ttl = result.ttlInSeconds ?? 60;
       const max =
@@ -1120,19 +1305,10 @@ export function buildApp(opts: AppOptions = {}) {
   });
 
   // Exposes standard X-RateLimit-* response headers on every rate-limited
-  // route. The installed @fastify/rate-limit version tracks hit counts in a
-  // store that's private to its own onRequest hook, with no read-only "peek"
-  // API, so we mirror it with our own counter built from the same
-  // `createRateLimit` helper and the route's own (global or overridden) limit
-  // config. One `checkRateLimit` instance is cached per route so its counter
-  // persists (and accumulates) across requests exactly like the real one —
-  // both increment exactly once per request against the same max/window, so
-  // they always agree on the numbers. Routes opted out via
+  // route, sourced from the primary limiter's result (already counted once in
+  // the onRequest hook above) so the headers and the 429 threshold always
+  // describe the same bucket. Routes opted out via
   // `config: { rateLimit: false }` (e.g. health checks) are skipped.
-  const rateLimitCheckers = new WeakMap<
-    object,
-    ReturnType<typeof fastify.createRateLimit>
-  >();
 
   function parseWindowToSeconds(window: string | number | undefined): number {
     if (typeof window === 'number') {
@@ -1168,31 +1344,13 @@ export function buildApp(opts: AppOptions = {}) {
         return payload;
       }
 
-      let checkRateLimit = rateLimitCheckers.get(routeConfig);
-      if (!checkRateLimit) {
-        // Mirror the primary bucket exactly: same limits, same merchant-aware
-        // key (Issue #559) — otherwise the reported remaining would track a
-        // different bucket than the one enforcing the limit.
-        checkRateLimit = fastify.createRateLimit({
-          ...(typeof routeConfig.rateLimit === "object"
-            ? routeConfig.rateLimit
-            : {}),
-          keyGenerator: merchantKeyGenerator,
-        });
-        rateLimitCheckers.set(routeConfig, checkRateLimit);
-      }
-
-      const result = (await checkRateLimit(request)) as {
-        max?: number;
-        remaining?: number;
-        ttlInSeconds?: number;
-      };
+      const result = rateLimitResults.get(request) ?? {};
 
       const max =
         typeof result.max === "number"
           ? result.max
           : typeof routeConfig.rateLimit === "object" &&
-              typeof (routeConfig.rateLimit as any).max === "number"
+            typeof (routeConfig.rateLimit as any).max === "number"
             ? (routeConfig.rateLimit as any).max
             : 1000;
       const windowStr =
@@ -1384,6 +1542,7 @@ export function buildApp(opts: AppOptions = {}) {
               ),
             );
         }
+        (request as ConcurrencyAcquiredRequest).__concurrencyAcquired = true;
       } catch (err) {
         request.log.error(
           { err, merchantId },
@@ -1395,7 +1554,11 @@ export function buildApp(opts: AppOptions = {}) {
 
   fastify.addHook(
     "onResponse",
-    async (request: FastifyRequest, _reply: FastifyReply) => {
+    async (request: FastifyRequest) => {
+      const marked = request as ConcurrencyAcquiredRequest;
+      if (!marked.__concurrencyAcquired) return;
+      marked.__concurrencyAcquired = false;
+
       const merchantId = (request.user as any)?.merchantId;
       if (!merchantId) return;
 
@@ -1433,7 +1596,7 @@ export function buildApp(opts: AppOptions = {}) {
   // Zod validation runs inside route handlers after this global preHandler, so
   // schemas receive trimmed, control-character-free, NFC-normalized strings.
 
-  auditRouteAuthPolicy(fastify);
+  auditRouteAuthPolicy(fastify, { mode: "enforce" });
 
   // Persist authentication rejections to the audit log (#665). Auth probing was
   // log-only, so security review had no queryable rejection history; this adds
@@ -1451,7 +1614,7 @@ export function buildApp(opts: AppOptions = {}) {
     // Route pattern (e.g. "/api/auth/refresh") rather than the raw URL, so
     // rejections group by endpoint and no query-string credential is stored.
     const path = request.routeOptions?.url ?? request.url.split("?")[0];
-    const ipReputationScore = await getAuthIpScore(request.ip);
+    const ipReputationScore = await getAuthIpScore(getClientIp(request));
 
     await logAuditEvent(
       "auth.rejected",
@@ -1474,16 +1637,20 @@ export function buildApp(opts: AppOptions = {}) {
     startTime,
     serviceVersion: SERVICE_VERSION,
     fetchImpl: opts.fetchImpl,
+    redisPing: async () => redis.ping(),
   });
 
   // --- Wallet Auth Challenge Store ----------------------------------------------
   // #386 — exponential backoff retry strategy
-  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
-  sharedRedis = redis;
 
   const domainEvents =
     opts.domainEventsQueue ??
-    new Queue("domain-events", { connection: redis });
+    new Queue("domain-events", {
+      connection: {
+        url: env.REDIS_URL,
+        maxRetriesPerRequest: null,
+      },
+    });
 
   if (typeof (domainEvents as any)?.on === "function") {
     (domainEvents as any).on("error", (err: unknown) => {
@@ -1503,8 +1670,12 @@ export function buildApp(opts: AppOptions = {}) {
         (domainEvents as any).connection.on("error", () => {});
       }
     }
-    await redis.quit().catch(() => {});
-    redis.disconnect();
+    if (typeof (redis as any)?.quit === "function") {
+      await (redis as any).quit().catch(() => {});
+    }
+    if (typeof (redis as any)?.disconnect === "function") {
+      (redis as any).disconnect();
+    }
   });
 
   // --- Auth IP reputation, token refresh & nonce replay (#task.md) -------------
@@ -1575,19 +1746,20 @@ export function buildApp(opts: AppOptions = {}) {
   async function enforceAuthIpReputation(
     request: FastifyRequest,
     reply: FastifyReply,
-  ): Promise<void> {
+  ): Promise<FastifyReply | void> {
     let score = 0;
     try {
-      score = await getAuthIpScore(request.ip);
+      score = await getAuthIpScore(getClientIp(request));
     } catch (err) {
       // Redis is unavailable — cannot verify reputation, so allow the request.
       request.log.warn(
-        { err: (err as Error).message, ip: request.ip },
+        { err: (err as Error).message, ip: getClientIp(request) },
         "Auth IP reputation check skipped (Redis unavailable)",
       );
     }
     if (score >= AUTH_IP_THRESHOLD) {
-      await reply
+      // Return the reply so the route handler does not run after the 429 (#983).
+      return reply
         .header("Retry-After", String(AUTH_IP_RETRY_AFTER_SECONDS))
         .code(429)
         .send(
@@ -1602,13 +1774,13 @@ export function buildApp(opts: AppOptions = {}) {
   async function recordAuthIpFailure(
     request: FastifyRequest,
   ): Promise<void> {
-    await updateAuthIpScore(request.ip, 1);
+    await updateAuthIpScore(getClientIp(request), 1);
   }
 
   async function recordAuthIpSuccess(
     request: FastifyRequest,
   ): Promise<void> {
-    await updateAuthIpScore(request.ip, -1);
+    await updateAuthIpScore(getClientIp(request), -1);
   }
 
   async function isJtiRevoked(jti: string): Promise<boolean> {
@@ -1617,6 +1789,11 @@ export function buildApp(opts: AppOptions = {}) {
 
   async function revokeJti(jti: string, ttlSeconds: number): Promise<void> {
     await redis.set(revokedJtiKey(jti), "1", "EX", ttlSeconds);
+  }
+
+  /** Atomically revokes `jti`; true only for the single caller that claimed it. */
+  async function claimJti(jti: string, ttlSeconds: number): Promise<boolean> {
+    return (await redis.set(revokedJtiKey(jti), "1", "EX", ttlSeconds, "NX")) === "OK";
   }
 
   async function incrementRefreshRate(merchantId: string): Promise<number> {
@@ -1673,7 +1850,6 @@ export function buildApp(opts: AppOptions = {}) {
     return fastify.jwt.sign({ merchantId, ownerId, jti });
   }
 
-  const GOOGLE_AUTH_GRACE_PERIOD_MS = 30_000;
   const GOOGLE_AUTH_LOCKOUT_KEY_PREFIX = "auth_fail:google:";
   const SESSION_KEY_PREFIX = "session:";
   const SESSION_INDEX_PREFIX = "sessions:";
@@ -1820,6 +1996,20 @@ export function buildApp(opts: AppOptions = {}) {
     return reply.code(401).send(createErrorResponse(ErrorCodes.UNAUTHORIZED, 'Unauthorized'));
   }
 
+  // Read straight from the database: a cached row could let a merchant that was
+  // just suspended or deleted keep refreshing.
+  const merchant = await prisma.merchant.findFirst({ where: { id: payload.merchantId } });
+  if (!merchant) {
+    await recordAuthIpFailure(request);
+    markAuthRejected(request);
+    return reply.code(401).send(createErrorResponse(ErrorCodes.UNAUTHORIZED, 'Unauthorized'));
+  }
+  if (merchant.deletedAt != null || merchant.status === 'suspended') {
+    return reply
+      .code(403)
+      .send(createErrorResponse(ErrorCodes.MERCHANT_SUSPENDED, 'Merchant is suspended'));
+  }
+
   const refreshCount = await incrementRefreshRate(payload.merchantId);
   if (refreshCount > REFRESH_RATE_LIMIT_MAX) {
     return reply
@@ -1828,7 +2018,13 @@ export function buildApp(opts: AppOptions = {}) {
       .send(createErrorResponse(ErrorCodes.RATE_LIMITED, 'Too many token refresh requests'));
   }
 
-  await revokeJti(payload.jti, remainingLifetime);
+  // Claim the jti atomically (SET NX) so concurrent refreshes with the same
+  // token cannot both pass the isJtiRevoked check above.
+  if (!(await claimJti(payload.jti, remainingLifetime))) {
+    await recordAuthIpFailure(request);
+    markAuthRejected(request);
+    return reply.code(401).send(createErrorResponse(ErrorCodes.UNAUTHORIZED, 'Unauthorized'));
+  }
   await recordAuthIpSuccess(request);
 
   return reply.send({
@@ -1856,16 +2052,20 @@ fastify.post<{ Body: z.infer<typeof WalletVerifyBody> }>('/api/auth/wallet/verif
   }
 
   // ── Lockout backoff check (#902) ──────────────────────────────────────────
-  if (await walletChallenges.isLockedOut(d.address)) {
-    reply.header("Retry-After", "900");
-    return reply
-      .code(429)
-      .send(
-        createErrorResponse(
-          ErrorCodes.WALLET_AUTH_LOCKOUT,
-          "Too many failed wallet authentication attempts. Address is temporarily locked out.",
-        ),
-      );
+  try {
+    if (await walletChallenges.isLockedOut(d.address)) {
+      reply.header("Retry-After", "900");
+      return reply
+        .code(429)
+        .send(
+          createErrorResponse(
+            ErrorCodes.WALLET_AUTH_LOCKOUT,
+            "Too many failed wallet authentication attempts. Address is temporarily locked out.",
+          ),
+        );
+    }
+  } catch (err) {
+    request.log.error({ err, address: d.address }, "[Auth] Unable to check wallet lockout");
   }
 
   // Atomically claim the server-issued challenge for this address. This is the
@@ -1949,6 +2149,14 @@ fastify.post<{ Body: z.infer<typeof WalletVerifyBody> }>('/api/auth/wallet/verif
     },
   });
 
+  if (merchant?.status === "suspended") {
+    await recordAuthIpFailure(request);
+    markAuthRejected(request);
+    return reply
+      .code(403)
+      .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Merchant account is suspended"));
+  }
+
   const response: Record<string, unknown> = { success: true, address: d.address };
   if (merchant) {
     response.token = await signMerchantJwt(merchant.id, merchant.ownerId);
@@ -1971,13 +2179,50 @@ fastify.get('/api/admin/auth/ip-score', {
   }
 
   const WalletChallengeBody = z.object({
-    address: z.string().min(1, "address is required"),
+    address: z
+      .string()
+      .min(1, "address is required")
+      .refine((address) => StrKey.isValidEd25519PublicKey(address), {
+        message: "address must be a valid Stellar public key",
+      }),
   });
+
+  // Challenges are cheap to request but each one is stored, so cap how many a
+  // single address may ask for. The per-IP limit is the gateway-wide one.
+  const CHALLENGE_RATE_LIMIT_MAX = 10;
+  const CHALLENGE_RATE_LIMIT_SECONDS = 60;
+
+  async function incrementChallengeRate(address: string): Promise<number> {
+    const rateKey = `auth_challenge_rate:${address}`;
+    const count = await redis.incr(rateKey);
+    if (count === 1) await redis.expire(rateKey, CHALLENGE_RATE_LIMIT_SECONDS);
+    return count;
+  }
 
   fastify.post<{ Body: WalletChallengeRouteBody }>(
     "/api/auth/challenge",
     async (request, reply) => {
       const d = WalletChallengeBody.parse(request.body);
+
+      try {
+        if ((await incrementChallengeRate(d.address)) > CHALLENGE_RATE_LIMIT_MAX) {
+          return reply
+            .header("Retry-After", String(CHALLENGE_RATE_LIMIT_SECONDS))
+            .code(429)
+            .send(
+              createErrorResponse(
+                ErrorCodes.RATE_LIMITED,
+                "Too many challenge requests for this address",
+              ),
+            );
+        }
+      } catch (err) {
+        // Best-effort like the auth IP score: Redis trouble must not block login.
+        request.log.warn(
+          { err: (err as Error).message },
+          "Challenge rate limit skipped (Redis unavailable)",
+        );
+      }
 
       let issued;
       try {
@@ -2010,14 +2255,26 @@ fastify.get('/api/admin/auth/ip-score', {
   }
 
   const LegacyWalletVerifyBody = z.object({
-    address: z.string().min(1, "address is required"),
+    address: StellarAddressSchema,
     signature: z.string().min(1, "signature is required"),
+    nonce: z.string().min(1).optional(),
+    challenge: z.string().min(1).optional(),
   });
 
   fastify.post<{ Body: WalletVerifyRouteBody }>(
     "/api/auth/verify",
+    {
+      preHandler: [enforceAuthIpReputation],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
     async (request, reply) => {
-      const d = LegacyWalletVerifyBody.parse(request.body);
+      let d: z.infer<typeof LegacyWalletVerifyBody>;
+      try {
+        d = LegacyWalletVerifyBody.parse(request.body);
+      } catch (err) {
+        await recordAuthIpFailure(request);
+        throw err;
+      }
 
       // ── Check lockout backoff (#902) ──────────────────────────────────────────
       try {
@@ -2070,6 +2327,7 @@ fastify.get('/api/admin/auth/ip-score', {
 
       if (consumed.status === "not_found") {
         await walletChallenges.recordFailure(d.address);
+        await recordAuthIpFailure(request);
         return reply
           .code(400)
           .send(
@@ -2082,6 +2340,7 @@ fastify.get('/api/admin/auth/ip-score', {
 
       if (consumed.status === "expired") {
         await walletChallenges.recordFailure(d.address);
+        await recordAuthIpFailure(request);
         return reply
           .code(400)
           .send(
@@ -2094,22 +2353,21 @@ fastify.get('/api/admin/auth/ip-score', {
 
       const challengeInfo = consumed.challenge;
 
-      try {
-        const keypair = Keypair.fromPublicKey(d.address);
-        const isValid = keypair.verify(
-          Buffer.from(challengeInfo.challenge),
-          Buffer.from(d.signature, "hex"),
-        );
-        if (!isValid) {
-          await walletChallenges.recordFailure(d.address);
-          return reply
-            .code(401)
-            .send(
-              createErrorResponse(ErrorCodes.UNAUTHORIZED, "Invalid signature"),
-            );
-        }
-      } catch (err) {
+      if (
+        challengeInfo.address !== d.address ||
+        (d.nonce && challengeInfo.nonce !== d.nonce) ||
+        (d.challenge && d.challenge !== challengeInfo.challenge)
+      ) {
         await walletChallenges.recordFailure(d.address);
+        await recordAuthIpFailure(request);
+        return reply
+          .code(409)
+          .send(createErrorResponse(ErrorCodes.INVALID_REQUEST, "Challenge does not match the one issued"));
+      }
+
+      if (!verifyWalletSignature(d.address, challengeInfo.challenge, d.signature)) {
+        await walletChallenges.recordFailure(d.address);
+        await recordAuthIpFailure(request);
         return reply
           .code(401)
           .send(
@@ -2120,44 +2378,38 @@ fastify.get('/api/admin/auth/ip-score', {
       // Reset lockout failure count on successful authentication (#902)
       await walletChallenges.resetFailures(d.address);
 
-      let merchant;
+      let nonceClaimed: boolean;
       try {
-        merchant = await prisma.merchant.upsert({
-          where: { id: d.address },
-          update: {},
-          create: {
-            id: d.address,
-            name: `Merchant ${d.address.substring(0, 6)}`,
-            ownerId: `owner-${d.address.substring(0, 6)}`,
-            settings: {},
-          },
-        });
-      } catch (err: any) {
-        if (err.code === "P2002") {
-          merchant = await prisma.merchant.findUnique({
-            where: { id: d.address },
-          });
-        } else {
-          throw err;
-        }
-      }
-
-      if (!merchant) {
+        nonceClaimed = await markNonceUsed(challengeInfo.nonce);
+      } catch (err) {
+        request.log.error({ err }, "Failed to record wallet nonce");
         return reply
-          .code(500)
-          .send(
-            createErrorResponse(
-              ErrorCodes.INTERNAL_ERROR,
-              "Failed to upsert merchant",
-            ),
-          );
+          .code(503)
+          .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Authentication service unavailable"));
+      }
+      if (!nonceClaimed) {
+        await recordAuthIpFailure(request);
+        markAuthRejected(request);
+        return reply
+          .code(409)
+          .send(createErrorResponse(ErrorCodes.INVALID_REQUEST, "Wallet nonce already used"));
       }
 
-      const token = fastify.jwt.sign({
-        merchantId: merchant.id,
-        ownerId: merchant.ownerId,
+      const merchant = await prisma.merchant.findFirst({
+        where: { OR: [{ id: d.address }, { ownerId: d.address }] },
       });
-      return reply.send({ token });
+      if (merchant && (merchant.deletedAt || merchant.status === "suspended")) {
+        await recordAuthIpFailure(request);
+        markAuthRejected(request);
+        return reply
+          .code(403)
+          .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Merchant account is unavailable"));
+      }
+
+      await recordAuthIpSuccess(request);
+      const response: Record<string, unknown> = { success: true, address: d.address };
+      if (merchant) response.token = await signMerchantJwt(merchant.id, merchant.ownerId);
+      return reply.send(response);
     },
   );
 
@@ -2165,20 +2417,21 @@ fastify.get('/api/admin/auth/ip-score', {
     token?: unknown;
   }
 
-  const GoogleAuthBody = z.object({
-    token: z.string().min(1, "token is required"),
-  });
-
   fastify.post<{ Body: GoogleAuthRouteBody }>(
     "/api/auth/google",
     async (request, reply) => {
+      if (!env.GOOGLE_CLIENT_ID) {
+        return reply
+          .code(503)
+          .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Google OAuth is not configured"));
+      }
+
       const d = GoogleAuthBody.parse(request.body);
 
       try {
-        const client = new OAuth2Client();
-        const ticket = await client.verifyIdToken({
+        const ticket = await googleOAuthClient.verifyIdToken({
           idToken: d.token,
-          audience: process.env.GOOGLE_CLIENT_ID,
+          audience: env.GOOGLE_CLIENT_ID,
         });
         const payload = ticket.getPayload();
         if (!payload) {
@@ -2188,6 +2441,17 @@ fastify.get('/api/admin/auth/ip-score', {
               createErrorResponse(
                 ErrorCodes.UNAUTHORIZED,
                 "Google token verification failed: invalid token payload",
+              ),
+            );
+        }
+        if (payload.email_verified !== true) {
+          request.log.warn("[Auth] Google OAuth rejected: email is not verified");
+          return reply
+            .code(401)
+            .send(
+              createErrorResponse(
+                ErrorCodes.UNAUTHORIZED,
+                "Google email is not verified",
               ),
             );
         }
@@ -2270,8 +2534,8 @@ fastify.get('/api/admin/auth/ip-score', {
 
         const tokenExpired =
           typeof payload.exp === "number" && Date.now() / 1000 > payload.exp;
-        const tokenAgeMs = tokenExpired ? Date.now() - payload.exp * 1000 : 0;
-        if (tokenExpired && tokenAgeMs > GOOGLE_AUTH_GRACE_PERIOD_MS) {
+        if (tokenExpired) {
+          const tokenAgeMs = Date.now() - payload.exp! * 1000;
           await incrementGoogleAuthLockout(email);
           request.log.warn(
             { email, expiredMs: tokenAgeMs },
@@ -2287,20 +2551,16 @@ fastify.get('/api/admin/auth/ip-score', {
             );
         }
 
-        if (tokenExpired) {
-          request.log.warn(
-            { email, expiredMs: tokenAgeMs },
-            "[Auth] Google OAuth accepted with expired token within grace period",
-          );
-        }
-
         request.log.info({ email }, "[Auth] Google OAuth accepted");
 
         await resetGoogleAuthLockout(email);
 
-        let merchant = await prisma.merchant.findFirst({
-          where: { ownerId: email, deletedAt: null },
-        });
+        let merchant = await prisma.merchant.findFirst({ where: { ownerId: email } });
+        if (merchant && (merchant.deletedAt || merchant.status === "suspended")) {
+          return reply
+            .code(403)
+            .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Merchant account is unavailable"));
+        }
         if (!merchant) {
           const merchantId = `google_${crypto.randomBytes(8).toString("hex")}`;
           merchant = await prisma.merchant.create({
@@ -2313,7 +2573,7 @@ fastify.get('/api/admin/auth/ip-score', {
           });
         }
 
-        const deviceInfo = `${request.ip || "unknown"} ${request.headers["user-agent"] ?? "unknown"}`;
+        const deviceInfo = `${getClientIp(request) || "unknown"} ${request.headers["user-agent"] ?? "unknown"}`;
         const jti = await createAuthSession(merchant.id, deviceInfo);
         const jwtToken = fastify.jwt.sign(
           { merchantId: merchant.id, ownerId: merchant.ownerId },
@@ -2334,11 +2594,51 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
+  // #1193 — subscription ids are UUIDs from the indexer, but subscriptions
+  // created before that migration carry legacy "wh_"-prefixed 32-hex ids.
+  // Accept both so POST /api/webhooks/:id/test works for every subscription.
+  const WEBHOOK_SUBSCRIPTION_ID_PATTERN =
+    /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|wh_[0-9a-fA-F]{32})$/;
+
+  const WebhookTestParams = z.object({
+    id: z
+      .string()
+      .regex(
+        WEBHOOK_SUBSCRIPTION_ID_PATTERN,
+        "Invalid webhook id: must be a UUID or a legacy wh_<id>",
+      ),
+  });
+
   fastify.post<{ Params: { id: string } }>(
     "/api/webhooks/:id/test",
-    { preValidation: [fastify.authenticate] },
+    {
+      preValidation: [fastify.authenticate],
+      schema: {
+        params: {
+          type: "object",
+          required: ["id"],
+          properties: {
+            id: {
+              type: "string",
+              pattern: WEBHOOK_SUBSCRIPTION_ID_PATTERN.source,
+            },
+          },
+        },
+      },
+    },
     async (request, reply) => {
-      const { id } = request.params;
+      const parsed = WebhookTestParams.safeParse(request.params);
+      if (!parsed.success) {
+        return reply
+          .code(400)
+          .send(
+            createErrorResponse(
+              ErrorCodes.VALIDATION_ERROR,
+              "Invalid webhook id: must be a UUID or a legacy wh_<id>",
+            ),
+          );
+      }
+      const { id } = parsed.data;
       const payload = request.user as MerchantJwtPayload;
 
       const existing = await prisma.webhookSubscription.findUnique({
@@ -2384,6 +2684,9 @@ fastify.get('/api/admin/auth/ip-score', {
           return reply
             .code(503)
             .send(createErrorResponse(ErrorCodes.INTERNAL_ERROR, "Indexer service unavailable"));
+        }
+        if (testResult.statusCode && (testResult.statusCode === 400 || testResult.statusCode === 403)) {
+          return reply.code(testResult.statusCode).send(testResult);
         }
         return reply.send(testResult);
       } catch (err) {
@@ -2492,34 +2795,51 @@ fastify.get('/api/admin/auth/ip-score', {
       const d = CreateMerchantBody.parse(request.body);
       const secret = d.secret || crypto.randomBytes(24).toString("hex");
       const secretHash = encryptField(hashSecret(secret));
-      const merchant = await prisma.$transaction(async (tx) => {
-        const created = await tx.merchant.create({
-          data: {
-            id: d.id,
-            name: d.name,
-            ownerId: d.ownerId,
-            settings: (d.settings as any) ?? {},
-            secretHash,
-          },
+      try {
+        const merchant = await prisma.$transaction(async (tx) => {
+          const created = await tx.merchant.create({
+            data: {
+              id: d.id,
+              name: d.name,
+              ownerId: d.ownerId,
+              settings: (d.settings as any) ?? {},
+              secretHash,
+            },
+          });
+          await logAuditEvent(
+            "merchant.created",
+            "merchant",
+            created.id,
+            { before: null, after: created },
+            request,
+            tx as unknown as Parameters<typeof logAuditEvent>[5],
+          );
+          return created;
         });
-        await logAuditEvent(
-          "merchant.created",
-          "merchant",
-          created.id,
-          { before: null, after: created },
-          request,
-          tx as unknown as Parameters<typeof logAuditEvent>[5],
-        );
-        return created;
-      });
-      if (!d.secret) {
-        fastify.log.warn(
-          { merchantId: merchant.id },
-          "Auto-generated merchant secret returned in response. This will only be shown once.",
-        );
+        if (!d.secret) {
+          fastify.log.warn(
+            { merchantId: merchant.id },
+            "Auto-generated merchant secret returned in response. This will only be shown once.",
+          );
+        }
+        const { secretHash: _hash, ...safeMerchant } = merchant;
+        return reply.code(201).send({ data: { merchant: safeMerchant, secret } });
+      } catch (err: any) {
+        if (
+          err?.code === "P2002" ||
+          (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002")
+        ) {
+          return reply
+            .code(409)
+            .send(
+              createErrorResponse(
+                ErrorCodes.CONFLICT,
+                "Merchant already exists",
+              ),
+            );
+        }
+        throw err;
       }
-      const { secretHash: _hash, ...safeMerchant } = merchant;
-      return reply.code(201).send({ data: { merchant: safeMerchant, secret } });
     },
   );
 
@@ -2528,33 +2848,42 @@ fastify.get('/api/admin/auth/ip-score', {
     {
       preValidation: [fastify.authenticate],
     },
-    async (request, reply): Promise<ApiResponse<Merchant>> => {
+    async (
+      request,
+      reply,
+    ): Promise<ApiResponse<Omit<Merchant, "secretHash">>> => {
       const { id } = request.params;
       const isServiceAuth = Boolean(request.headers["x-service-token"]);
       const payload = request.user as MerchantJwtPayload;
 
       const merchant = await prisma.merchant.findFirst({
         where: { id, deletedAt: null },
+        select: {
+          id: true,
+          name: true,
+          ownerId: true,
+          createdAt: true,
+          deletedAt: true,
+          status: true,
+          settings: true,
+          kycStatus: true,
+        },
       });
       if (!merchant) {
         reply.code(404);
-        return {
-          error: createErrorResponse(
-            ErrorCodes.NOT_FOUND,
-            "Merchant not found",
-          ),
-        };
+        return createErrorResponse(
+          ErrorCodes.NOT_FOUND,
+          "Merchant not found",
+        );
       }
 
       // Check authorization: service-auth can view any merchant, JWT callers only their own
       if (!isServiceAuth && payload.merchantId !== id) {
         reply.code(403);
-        return {
-          error: createErrorResponse(
-            ErrorCodes.FORBIDDEN,
-            "You do not have access to this merchant",
-          ),
-        };
+        return createErrorResponse(
+          ErrorCodes.FORBIDDEN,
+          "You do not have access to this merchant",
+        );
       }
 
       return { data: merchant };
@@ -2569,6 +2898,17 @@ fastify.get('/api/admin/auth/ip-score', {
     },
     async (request, reply) => {
       const { id } = request.params;
+      const payload = request.user as MerchantJwtPayload;
+      const isServiceAuth = Boolean(request.headers["x-service-token"]);
+      const isAdmin =
+        isServiceAuth ||
+        payload.merchantId === env.ADMIN_ADDRESS ||
+        payload.merchantId === id;
+      if (!isAdmin) {
+        return reply
+          .code(403)
+          .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Forbidden"));
+      }
       const merchant = await prisma.merchant.findFirst({
         where: { id, deletedAt: null },
       });
@@ -2593,47 +2933,31 @@ fastify.get('/api/admin/auth/ip-score', {
           tx as unknown as Parameters<typeof logAuditEvent>[5],
         );
 
-        // Best-effort cascade: cancel initiated payments
-        try {
-          const cancelled = await tx.payment.updateMany({
-            where: { merchantId: id, status: "initiated" },
-            data: { status: "cancelled" },
-          });
-          await logAuditEvent(
-            "payments.bulk-cancelled",
-            "merchant",
-            id,
-            { before: null, after: { affectedCount: cancelled.count } },
-            request,
-            tx as unknown as Parameters<typeof logAuditEvent>[5],
-          );
-        } catch (err) {
-          request.log.error(
-            { err, merchantId: id },
-            "Failed to cancel initiated payments during merchant soft-delete",
-          );
-        }
+        const cancelled = await tx.payment.updateMany({
+          where: { merchantId: id, status: "initiated" },
+          data: { status: "cancelled" },
+        });
+        await logAuditEvent(
+          "payments.bulk-cancelled",
+          "merchant",
+          id,
+          { before: null, after: { affectedCount: cancelled.count } },
+          request,
+          tx as unknown as Parameters<typeof logAuditEvent>[5],
+        );
 
-        // Best-effort cascade: fail pending settlements
-        try {
-          const failed = await tx.settlement.updateMany({
-            where: { merchantId: id, status: "pending" },
-            data: { status: "failed", completedAt: new Date() },
-          });
-          await logAuditEvent(
-            "settlements.bulk-failed",
-            "merchant",
-            id,
-            { before: null, after: { affectedCount: failed.count } },
-            request,
-            tx as unknown as Parameters<typeof logAuditEvent>[5],
-          );
-        } catch (err) {
-          request.log.error(
-            { err, merchantId: id },
-            "Failed to fail pending settlements during merchant soft-delete",
-          );
-        }
+        const failed = await tx.settlement.updateMany({
+          where: { merchantId: id, status: "pending" },
+          data: { status: "failed", completedAt: new Date() },
+        });
+        await logAuditEvent(
+          "settlements.bulk-failed",
+          "merchant",
+          id,
+          { before: null, after: { affectedCount: failed.count } },
+          request,
+          tx as unknown as Parameters<typeof logAuditEvent>[5],
+        );
       });
 
       return reply.code(200).send({ success: true });
@@ -2655,6 +2979,17 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(
             createErrorResponse(ErrorCodes.NOT_FOUND, "Merchant not found"),
           );
+      const payload = request.user as MerchantJwtPayload;
+      const isAdmin = payload.merchantId === env.ADMIN_ADDRESS;
+      if (
+        !isAdmin &&
+        payload.merchantId !== id &&
+        (!payload.ownerId || payload.ownerId !== merchant.ownerId)
+      ) {
+        return reply
+          .code(403)
+          .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Forbidden"));
+      }
       if (!merchant.deletedAt) {
         return reply
           .code(400)
@@ -2666,12 +3001,33 @@ fastify.get('/api/admin/auth/ip-score', {
           );
       }
 
-      const restored = await prisma.merchant.update({
-        where: { id },
-        data: { deletedAt: null },
+      const restored = await prisma.$transaction(async (tx) => {
+        const updated = await tx.merchant.update({
+          where: { id },
+          data: { deletedAt: null },
+        });
+        await logAuditEvent(
+          "merchant.restored",
+          "merchant",
+          updated.id,
+          { before: merchant, after: updated },
+          request,
+          tx as unknown as Parameters<typeof logAuditEvent>[5],
+        );
+        return updated;
+      });
+      activeMerchantCache.invalidate(id);
+      await redis.del(`merchant:${id}`).catch((err: unknown) => {
+        request.log.warn(
+          { err, merchantId: id },
+          "Merchant cache invalidation failed (non-fatal)",
+        );
       });
 
-      return reply.code(200).send({ success: true, merchant: restored });
+      const { secretHash: _hash, ...safeMerchant } = restored;
+      return reply
+        .code(200)
+        .send({ success: true, merchant: safeMerchant });
     },
   );
 
@@ -2722,7 +3078,7 @@ fastify.get('/api/admin/auth/ip-score', {
         tx as unknown as Parameters<typeof logAuditEvent>[5],
       );
     });
-    merchantCache.invalidate(id);
+    activeMerchantCache.invalidate(id);
 
     // #744 — Invalidate cached merchant data so the suspended/unsuspended
     // status is visible to read paths immediately.
@@ -2799,6 +3155,17 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(
             createErrorResponse(ErrorCodes.NOT_FOUND, "Merchant not found"),
           );
+      const payload = request.user as MerchantJwtPayload;
+      const isAdmin = payload.merchantId === env.ADMIN_ADDRESS;
+      if (
+        !isAdmin &&
+        payload.merchantId !== id &&
+        (!payload.ownerId || payload.ownerId !== merchant.ownerId)
+      ) {
+        return reply
+          .code(403)
+          .send(createErrorResponse(ErrorCodes.FORBIDDEN, "Forbidden"));
+      }
 
       const currentSettings = (merchant.settings ?? {}) as Record<
         string,
@@ -2821,7 +3188,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
         return merchantUpdate;
       });
-      merchantCache.invalidate(id);
+      activeMerchantCache.invalidate(id);
 
       // #744 — Invalidate cached merchant data so updated settings are
       // visible to read paths immediately.
@@ -2829,7 +3196,7 @@ fastify.get('/api/admin/auth/ip-score', {
         request.log.warn({ err, merchantId: id }, "Merchant cache invalidation failed (non-fatal)");
       });
 
-      const { secretHash: _secretHash, ...safeMerchant } = updated;
+      const { secretHash: _hash, ...safeMerchant } = updated;
       return reply.code(200).send({ data: { merchant: safeMerchant } });
     },
   );
@@ -2878,6 +3245,13 @@ fastify.get('/api/admin/auth/ip-score', {
         return merchantUpdate;
       });
 
+      activeMerchantCache.invalidate(id);
+
+      // Invalidate cached merchant data so the updated KYC status is visible immediately
+      await redis.del(`merchant:${id}`).catch((err: unknown) => {
+        request.log.warn({ err, merchantId: id }, "Merchant cache invalidation failed (non-fatal)");
+      });
+
       return reply.code(200).send({ data: { merchant: updated } });
     },
   );
@@ -2918,7 +3292,7 @@ fastify.get('/api/admin/auth/ip-score', {
       // ── 1b. Merchant must exist, be active (not soft-deleted) and not suspended ──
       const merchant = await getCachedMerchant(
         d.merchantId,
-        merchantCache,
+        activeMerchantCache,
         (id) => prisma.merchant.findFirst({ where: { id, deletedAt: null } }),
       );
       if (!merchant) {
@@ -2970,33 +3344,58 @@ fastify.get('/api/admin/auth/ip-score', {
           );
       }
 
-      const payloadHash = idempotencyKey === null
-        ? null
-        : crypto.createHash("sha256").update(JSON.stringify(d)).digest("hex");
+      // #1259: scoped by merchantId (buildPaymentIdempotencyKey), matching
+      // settlement-engine's own convention, so two merchants can never
+      // collide on the same client-chosen key string.
+      const scopedIdempotencyKey = idempotencyKey
+        ? buildPaymentIdempotencyKey(d.merchantId, idempotencyKey)
+        : null;
+      const payloadHash = scopedIdempotencyKey
+        ? computePaymentPayloadHash({
+            merchantId: d.merchantId,
+            payerId: d.payerId,
+            amount: d.amount,
+            asset: d.asset,
+            reference: d.reference,
+            convertTo: d.convertTo,
+          })
+        : null;
+      const idempotencyPayloadMismatch = () =>
+        reply
+          .code(409)
+          .send(
+            createErrorResponse(
+              "IDEMPOTENCY_PAYLOAD_MISMATCH",
+              "Idempotency-Key was already used with different request parameters",
+            ),
+          );
 
-      // ── 3. Idempotency is scoped to this merchant and request payload ─────────
-      if (idempotencyKey !== null) {
-        const now = new Date();
+      // ── 3. Idempotency check: look for a non-expired record with the same key ───
+      // Checked before the FX quote fetch below so a cache hit never incurs
+      // an unnecessary upstream call.
+      if (scopedIdempotencyKey !== null) {
         const existing = await prisma.payment.findFirst({
           where: {
             merchantId: d.merchantId,
-            idempotencyKey,
-            idempotencyKeyExpiresAt: { gt: now },
+            idempotencyKey: scopedIdempotencyKey,
+            idempotencyKeyExpiresAt: { gt: new Date() },
           },
         });
 
         if (existing) {
-          if (existing.idempotencyPayloadHash !== payloadHash) {
-            return reply.code(409).send(createErrorResponse(
-              ErrorCodes.INVALID_REQUEST,
-              "Idempotency-Key was already used with a different payload",
-            ));
+          const storedHash = await redis
+            .get(paymentIdempotencyHashKey(scopedIdempotencyKey))
+            .catch(() => null);
+          if (storedHash && payloadHash && storedHash !== payloadHash) {
+            return idempotencyPayloadMismatch();
           }
           request.log.info(
             { idempotencyKey, paymentId: existing.id },
             "Idempotency hit — returning cached payment",
           );
-          return reply.code(200).send({ data: existing });
+          // Echo back the client's raw key, not the merchant-scoped value
+          // stored internally in the DB column.
+          return reply.code(200).send({ data: { ...existing, idempotencyKey } });
         }
       }
 
@@ -3004,6 +3403,7 @@ fastify.get('/api/admin/auth/ip-score', {
       const idempotencyKeyExpiresAt = idempotencyKey
         ? new Date(Date.now() + IDEMPOTENCY_TTL_MS)
         : null;
+      const paymentId = "pay_" + crypto.randomUUID().replace(/-/g, "");
 
       let fxQuote: Awaited<ReturnType<typeof fxClient.getQuote>> = null;
       if (d.convertTo) {
@@ -3032,59 +3432,88 @@ fastify.get('/api/admin/auth/ip-score', {
         }
       }
 
-      let payment;
-      try {
-        payment = await prisma.$transaction(async (tx) => {
-          const created = await tx.payment.create({
-            data: {
-              id: "pay_" + crypto.randomUUID().replace(/-/g, ""),
-              merchantId: d.merchantId,
-              payerId: d.payerId,
-              amount: d.amount,
-              asset: d.asset,
-              reference: d.reference,
-              status: "initiated",
-              idempotencyKey: idempotencyKey ?? undefined,
-              idempotencyPayloadHash: payloadHash ?? undefined,
-              idempotencyKeyExpiresAt: idempotencyKeyExpiresAt ?? undefined,
-              convertTo: fxQuote?.to ?? undefined,
-              convertedAmount: fxQuote?.result ?? undefined,
-              fxRate: fxQuote?.rate ?? undefined,
-              fxQuoteId: fxQuote?.quoteId ?? undefined,
-              fxQuoteExpiresAt: fxQuote?.expiresAt ? new Date(fxQuote.expiresAt) : undefined,
-            },
-          });
-          await logAuditEvent(
-            "payment.created",
-            "payment",
-            created.id,
-            { before: null, after: created },
-            request,
-            tx as unknown as Parameters<typeof logAuditEvent>[5],
-          );
-          return created;
-        });
-      } catch (err: unknown) {
-        if (
-          idempotencyKey !== null &&
+      // #1259: adopts the shared withIdempotency helper (Redis NX claim,
+      // guarded create, P2002-winner fallback) instead of hand-rolled
+      // create/catch logic.
+      const outcome = await withIdempotency({
+        key: scopedIdempotencyKey,
+        redis,
+        redisTtlSeconds: IDEMPOTENCY_TTL_SECONDS,
+        // Settlement dialect: the claim value is the new record's id, so a
+        // race loser resolves the winner's full record via resolveClaim,
+        // then this route does its own payload-hash comparison (stored
+        // separately via paymentIdempotencyHashKey) rather than relying on
+        // withIdempotency's own claimValue-vs-payloadHash check.
+        claimValue: paymentId,
+        lookupExisting: scopedIdempotencyKey
+          ? () =>
+              prisma.payment.findFirst({
+                where: {
+                  idempotencyKey: scopedIdempotencyKey,
+                  idempotencyKeyExpiresAt: { gt: new Date() },
+                },
+              })
+          : undefined,
+        resolveClaim: (storedId) =>
+          prisma.payment.findUnique({ where: { id: storedId } }),
+        create: () =>
+          prisma.$transaction(async (tx) => {
+            const created = await tx.payment.create({
+              data: {
+                id: paymentId,
+                merchantId: d.merchantId,
+                payerId: d.payerId,
+                amount: d.amount,
+                asset: d.asset,
+                reference: d.reference,
+                status: "initiated",
+                idempotencyKey: scopedIdempotencyKey ?? undefined,
+                idempotencyKeyExpiresAt: idempotencyKeyExpiresAt ?? undefined,
+              },
+            });
+            await logAuditEvent(
+              "payment.created",
+              "payment",
+              created.id,
+              { before: null, after: created },
+              request,
+              tx as unknown as Parameters<typeof logAuditEvent>[5],
+            );
+            return created;
+          }),
+        isUniqueViolation: (err) =>
           err instanceof Prisma.PrismaClientKnownRequestError &&
-          err.code === "P2002"
-        ) {
-          const raced = await prisma.payment.findFirst({
-            where: { merchantId: d.merchantId, idempotencyKey, idempotencyKeyExpiresAt: { gt: new Date() } },
-          });
-          if (raced) {
-            if (raced.idempotencyPayloadHash !== payloadHash) {
-              return reply.code(409).send(createErrorResponse(
-                ErrorCodes.INVALID_REQUEST,
-                "Idempotency-Key was already used with a different payload",
-              ));
-            }
-            request.log.info({ idempotencyKey, paymentId: raced.id }, "Idempotency race lost — returning winner");
-            return reply.code(200).send({ data: raced });
+          err.code === "P2002",
+      });
+
+      const payment = outcome.result;
+
+      if (outcome.deduped) {
+        if (scopedIdempotencyKey && payloadHash) {
+          const storedHash = await redis
+            .get(paymentIdempotencyHashKey(scopedIdempotencyKey))
+            .catch(() => null);
+          if (storedHash && storedHash !== payloadHash) {
+            return idempotencyPayloadMismatch();
           }
         }
-        throw err;
+        request.log.info(
+          { idempotencyKey, paymentId: payment.id, source: outcome.source },
+          "Idempotency race lost — returning winner",
+        );
+        return reply.code(200).send({ data: { ...payment, idempotencyKey } });
+      }
+
+      // Fresh create: store the payload hash for future mismatch detection.
+      if (scopedIdempotencyKey && payloadHash) {
+        await redis
+          .set(
+            paymentIdempotencyHashKey(scopedIdempotencyKey),
+            payloadHash,
+            "EX",
+            IDEMPOTENCY_TTL_SECONDS,
+          )
+          .catch(() => undefined);
       }
 
       request.log.info(
@@ -3116,11 +3545,13 @@ fastify.get('/api/admin/auth/ip-score', {
           );
         });
 
+      // Echo back the client's raw key, not the merchant-scoped value stored
+      // internally in the DB column.
       if (d.convertTo) {
-        return reply.code(201).send({ data: { ...payment, fxQuote } });
+        return reply.code(201).send({ data: { ...payment, idempotencyKey, fxQuote } });
       }
 
-      return reply.code(201).send({ data: payment });
+      return reply.code(201).send({ data: { ...payment, idempotencyKey } });
     },
   );
 
@@ -3156,10 +3587,29 @@ fastify.get('/api/admin/auth/ip-score', {
       schema: paymentsListRouteSchema,
     },
     async (request, reply) => {
+      if (request.validationError) {
+        return reply
+          .code(400)
+          .send(
+            createErrorResponse(
+              ErrorCodes.VALIDATION_ERROR,
+              request.validationError.message,
+              request.validationError.validation,
+              request.id,
+            ),
+          );
+      }
       const query = PaymentListQuery.parse(request.query);
       const { status, from, to, limit, page, includeEvents, includeDeleted } = query;
-      const eventPage = parseInt((request.query as any)?.eventPage ?? "1", 10) || 1;
-      const eventLimit = parseInt((request.query as any)?.eventLimit ?? "10", 10) || 10;
+      // #1195 — validate event pagination and forward it to the indexer so the
+      // requested window is paged server-side rather than sliced from whatever
+      // the indexer happens to return first.
+      const { eventPage, eventLimit } = z
+        .object({
+          eventPage: z.coerce.number().int().min(1).default(1),
+          eventLimit: z.coerce.number().int().min(1).max(100).default(10),
+        })
+        .parse(request.query);
       const requestedMerchantId = (request.query as { merchantId?: string })
         .merchantId;
 
@@ -3225,6 +3675,7 @@ fastify.get('/api/admin/auth/ip-score', {
             const events = await indexerClient.getPaymentEvents(
               merchantId,
               request.headers,
+              { page: eventPage, limit: eventLimit },
             );
             return [merchantId, events] as const;
           }),
@@ -3236,10 +3687,13 @@ fastify.get('/api/admin/auth/ip-score', {
         if (!allEvents || allEvents.length === 0) {
           return { ...payment, events: null };
         }
-        // Apply event pagination: slice events based on eventPage and eventLimit
-        const startIdx = (eventPage - 1) * eventLimit;
-        const endIdx = startIdx + eventLimit;
-        const paginatedEvents = allEvents.slice(startIdx, endIdx);
+        // The indexer pages with the forwarded eventPage/eventLimit, so the
+        // returned events already are the requested window. Slice only when a
+        // response arrives unpaged (larger than one requested page).
+        const paginatedEvents =
+          allEvents.length > eventLimit
+            ? allEvents.slice((eventPage - 1) * eventLimit, eventPage * eventLimit)
+            : allEvents;
         return {
           ...payment,
           events: paginatedEvents,
@@ -3261,35 +3715,47 @@ fastify.get('/api/admin/auth/ip-score', {
   fastify.get<{
     Params: { id: string };
     Querystring: { includeEvents?: string };
-  }>("/api/payments/:id", async (request, reply) => {
-    const { id } = request.params;
-    const payment = await prisma.payment.findUnique({ where: { id } });
-    if (!payment)
-      return reply
-        .code(404)
-        .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
+  }>(
+    "/api/payments/:id",
+    { preValidation: [fastify.authenticate] },
+    async (request, reply) => {
+      const { id } = request.params;
+      const payment = await prisma.payment.findUnique({ where: { id } });
+      if (!payment)
+        return reply
+          .code(404)
+          .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
 
-    // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
-    // enrichment source only: if it is unavailable, `events` is null and the
-    // payment is still returned so the endpoint never fails on indexer issues.
-    if (request.query.includeEvents === "true") {
-      // Forward tracing headers so the indexer call is part of the same trace (#118).
-      const events = await indexerClient.getPaymentEvents(
-        payment.merchantId,
-        request.headers,
-      );
-      return { data: { ...payment, events } };
-    }
+      // Optional on-chain event enrichment (?includeEvents=true). The indexer is an
+      // enrichment source only: if it is unavailable, `events` is null and the
+      // payment is still returned so the endpoint never fails on indexer issues.
+      if (request.query.includeEvents === "true") {
+        // Forward tracing headers so the indexer call is part of the same trace (#118).
+        const events = await indexerClient.getPaymentEvents(
+          payment.merchantId,
+          request.headers,
+        );
+        return { data: { ...payment, events } };
+      }
 
-    return { data: payment };
-  });
+      return { data: payment };
+    },
+  );
 
   // GET /api/payments/:id/events — ordered on-chain event trail for one payment.
   //
   // Ownership: only the payment's merchant (or the configured admin) may read
   // the events. Non-owning callers receive the same 404 as an unknown id so the
   // endpoint cannot be used to probe which payment ids exist.
-  fastify.get<{ Params: { id: string } }>(
+  //
+  // Indexer availability: the client call is bounded by the indexer timeout and
+  // resolves to null on timeout/network/non-2xx. That surfaces as a structured
+  // 503 with Retry-After — never a fabricated empty trail — so callers can tell
+  // "no events" apart from "event index is down".
+  fastify.get<{
+    Params: { id: string };
+    Querystring: { page?: number; limit?: number; cursor?: string };
+  }>(
     "/api/payments/:id/events",
     {
       preValidation: [fastify.authenticate],
@@ -3317,19 +3783,23 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(createErrorResponse(ErrorCodes.NOT_FOUND, "Payment not found"));
       }
 
+      const { page, limit, cursor } = request.query;
       const events = await indexerClient.getPaymentEvents(
         payment.merchantId,
         request.headers,
+        { page, limit, cursor },
       );
       if (events === null) {
         // Do not return [] — that would claim the payment has no event trail
         // when the indexer is simply unreachable.
         return reply
           .code(503)
+          .header("Retry-After", "5")
           .send(
             createErrorResponse(
               ErrorCodes.GATEWAY_TIMEOUT,
               "Event index unavailable, please retry",
+              { service: "indexer", retryAfterSeconds: 5 },
             ),
           );
       }
@@ -3469,106 +3939,167 @@ fastify.get('/api/admin/auth/ip-score', {
         }
       }
 
-      // Deduplicate IDs. The per-item result list mirrors this deduplicated,
-      // input-ordered set so summary shape is stable across replays.
-      const uniqueIds = [...new Set(d.paymentIds)];
+      // Redis lock to serialize operations on the same idempotency key and avoid
+      // concurrent duplicate cancellation transactions.
+      const lockKey = idempotencyKey
+        ? `${BULK_CANCEL_LOCK_PREFIX}${idempotencyKey}:lock`
+        : null;
+      const lockToken = lockKey ? crypto.randomUUID() : null;
+      let lockAcquired = false;
 
-      const payments = await prisma.payment.findMany({
-        where: { id: { in: uniqueIds } },
-      });
-
-      const paymentMap = new Map(payments.map((p) => [p.id, p]));
-
-      const cancelledIds: string[] = [];
-      const skippedIds: string[] = [];
-      const errorIds: string[] = [];
-      const toCancelIds: string[] = [];
-      const items: {
-        id: string;
-        status: "cancelled" | "skipped" | "error";
-        reason?: string;
-      }[] = [];
-
-      for (const id of uniqueIds) {
-        const payment = paymentMap.get(id);
-        if (!payment) {
-          skippedIds.push(id);
-          items.push({ id, status: "skipped", reason: "not_found" });
-          continue;
-        }
-        if (payment.merchantId !== merchantId) {
-          skippedIds.push(id);
-          items.push({ id, status: "skipped", reason: "not_owned" });
-          continue;
-        }
-        if (payment.status === "cancelled") {
-          // A retry (or a fresh-key replay) must report an already-cancelled
-          // payment as cancelled, not as an error/skip.
-          cancelledIds.push(id);
-          items.push({ id, status: "cancelled" });
-          continue;
-        }
-        if (payment.status !== "initiated") {
-          skippedIds.push(id);
-          items.push({
-            id,
-            status: "skipped",
-            reason: `status:${payment.status}`,
-          });
-          continue;
-        }
-        cancelledIds.push(id);
-        toCancelIds.push(id);
-        items.push({ id, status: "cancelled" });
-      }
-
-      if (toCancelIds.length > 0) {
-        await prisma.$transaction(async (tx) => {
-          for (const id of toCancelIds) {
-            const before = paymentMap.get(id)!;
-            const updated = await tx.payment.update({
-              where: { id },
-              data: { status: "cancelled" },
-            });
-            await logAuditEvent(
-              "payment.status.changed",
-              "payment",
-              id,
-              { before, after: updated },
-              request,
-              tx as unknown as Parameters<typeof logAuditEvent>[5],
-            );
-          }
-        });
-      }
-
-      const summary = {
-        cancelled: cancelledIds.length,
-        skipped: skippedIds.length,
-        errors: errorIds.length,
-        cancelledIds,
-        skippedIds,
-        errorIds,
-        items,
-      };
-
-      if (summaryKey) {
+      if (lockKey && lockToken) {
         try {
-          await redis.set(
-            summaryKey,
-            JSON.stringify(summary),
-            "EX",
-            IDEMPOTENCY_TTL_SECONDS,
+          const res = await redis.set(
+            lockKey,
+            lockToken,
+            "PX",
+            BULK_CANCEL_LOCK_TTL_MS,
+            "NX",
           );
+          if (res !== "OK" && res !== true && res !== "1") {
+            return reply
+              .code(409)
+              .send(
+                createErrorResponse(
+                  ErrorCodes.CONCURRENCY_EXCEEDED,
+                  "A bulk-cancel operation with this idempotency key is already in progress",
+                ),
+              );
+          }
+          lockAcquired = true;
         } catch (err) {
           request.log.warn(
             { err, idempotencyKey },
-            "Failed to persist bulk-cancel idempotency summary",
+            "Failed to acquire Redis lock for bulk-cancel — proceeding without lock",
           );
         }
       }
 
-      return reply.code(200).send(summary);
+      try {
+        // Deduplicate IDs. The per-item result list mirrors this deduplicated,
+        // input-ordered set so summary shape is stable across replays.
+        const uniqueIds = [...new Set(d.paymentIds)];
+
+        const payments = await prisma.payment.findMany({
+          where: { id: { in: uniqueIds } },
+        });
+
+        const paymentMap = new Map(payments.map((p) => [p.id, p]));
+
+        const cancelledIds: string[] = [];
+        const skippedIds: string[] = [];
+        const errorIds: string[] = [];
+        const toCancelIds: string[] = [];
+        const items: {
+          id: string;
+          status: "cancelled" | "skipped" | "error";
+          reason?: string;
+        }[] = [];
+
+        for (const id of uniqueIds) {
+          const payment = paymentMap.get(id);
+          if (!payment) {
+            skippedIds.push(id);
+            items.push({ id, status: "skipped", reason: "not_found" });
+            continue;
+          }
+          if (payment.merchantId !== merchantId) {
+            skippedIds.push(id);
+            items.push({ id, status: "skipped", reason: "not_owned" });
+            continue;
+          }
+          if (payment.status === "cancelled") {
+            // A retry (or a fresh-key replay) must report an already-cancelled
+            // payment as cancelled, not as an error/skip.
+            cancelledIds.push(id);
+            items.push({ id, status: "cancelled" });
+            continue;
+          }
+          if (payment.status !== "initiated") {
+            skippedIds.push(id);
+            items.push({
+              id,
+              status: "skipped",
+              reason: `status:${payment.status}`,
+            });
+            continue;
+          }
+          cancelledIds.push(id);
+          toCancelIds.push(id);
+          items.push({ id, status: "cancelled" });
+        }
+
+        if (toCancelIds.length > 0) {
+          await prisma.$transaction(async (tx) => {
+            for (const id of toCancelIds) {
+              const before = paymentMap.get(id)!;
+              const updated = await tx.payment.update({
+                where: { id },
+                data: { status: "cancelled" },
+              });
+              await logAuditEvent(
+                "payment.status.changed",
+                "payment",
+                id,
+                { before, after: updated },
+                request,
+                tx as unknown as Parameters<typeof logAuditEvent>[5],
+              );
+            }
+          });
+        }
+
+        const summary = {
+          cancelled: cancelledIds.length,
+          skipped: skippedIds.length,
+          errors: errorIds.length,
+          cancelledIds,
+          skippedIds,
+          errorIds,
+          items,
+        };
+
+        if (summaryKey) {
+          try {
+            await redis.set(
+              summaryKey,
+              JSON.stringify(summary),
+              "EX",
+              IDEMPOTENCY_TTL_SECONDS,
+            );
+          } catch (err) {
+            request.log.warn(
+              { err, idempotencyKey },
+              "Failed to persist bulk-cancel idempotency summary",
+            );
+          }
+        }
+
+        return reply.code(200).send(summary);
+      } finally {
+        if (lockAcquired && lockKey && lockToken) {
+          try {
+            if (typeof redis.eval === "function") {
+              await redis.eval(
+                BULK_CANCEL_RELEASE_LOCK_SCRIPT,
+                1,
+                lockKey,
+                lockToken,
+              );
+            } else {
+              const current = await redis.get(lockKey);
+              if (current === lockToken) {
+                await redis.del(lockKey);
+              }
+            }
+          } catch (err) {
+            request.log.warn(
+              { err, idempotencyKey },
+              "Failed to release bulk-cancel Redis lock",
+            );
+          }
+        }
+      }
     },
   );
 
@@ -3578,7 +4109,13 @@ fastify.get('/api/admin/auth/ip-score', {
   }>(
     "/api/settlements/:id/status",
     {
-      preValidation: [fastify.authenticate],
+      preValidation: async (request: FastifyRequest, reply: FastifyReply) => {
+        if (request.headers["x-service-token"]) {
+          await fastify.serviceAuth(request, reply);
+          return;
+        }
+        await fastify.authenticate(request, reply);
+      },
       preHandler: [logRequestBody],
       config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
     },
@@ -3612,6 +4149,25 @@ fastify.get('/api/admin/auth/ip-score', {
           .send(
             createErrorResponse(ErrorCodes.NOT_FOUND, "Settlement not found"),
           );
+
+      const isServiceAuth = Boolean(request.headers["x-service-token"]);
+      const callerMerchantId =
+        (request as any).merchantId ??
+        (request.user as MerchantJwtPayload | undefined)?.merchantId;
+      const isAdmin = callerMerchantId === env.ADMIN_ADDRESS;
+
+      if (!isServiceAuth && !isAdmin) {
+        if (!callerMerchantId || callerMerchantId !== settlement.merchantId) {
+          return reply
+            .code(403)
+            .send(
+              createErrorResponse(
+                ErrorCodes.FORBIDDEN,
+                "You do not have access to this settlement",
+              ),
+            );
+        }
+      }
 
       const allowed = SETTLEMENT_STATUS_TRANSITIONS[settlement.status] ?? [];
       if (
@@ -3660,10 +4216,9 @@ fastify.get('/api/admin/auth/ip-score', {
 
   // Settlements
   //
-  // Authorization: service-to-service callers (x-service-token) may pass
-  // merchantId to filter across merchants. Merchant-authenticated callers
-  // (JWT) are always scoped to their own merchantId — the query parameter is
-  // ignored for them so one merchant can never read another's settlements.
+  // Service-auth callers may pass merchantId across merchants. Merchant JWTs
+  // are scoped to their merchant, except an admin JWT may request deleted
+  // settlements across merchants.
   fastify.get<{
     Querystring: z.infer<typeof SettlementListQuery> & { merchantId?: string };
   }>(
@@ -3680,16 +4235,40 @@ fastify.get('/api/admin/auth/ip-score', {
     },
     async (request, reply) => {
       const query = SettlementListQuery.parse(request.query);
-      const { status, from, to, limit, page } = query;
+      const {
+        status,
+        from,
+        to,
+        limit,
+        page,
+        startDate,
+        endDate,
+        includeDeleted,
+      } = query;
       const requestedMerchantId = (request.query as { merchantId?: string })
         .merchantId;
 
       const isServiceAuth = Boolean(request.headers["x-service-token"]);
-      const scopedMerchantId = isServiceAuth
-        ? requestedMerchantId
-        : (request.user as { merchantId?: string } | undefined)?.merchantId;
+      const jwtMerchantId = (
+        request.user as { merchantId?: string } | undefined
+      )?.merchantId;
+      const isAdminJwt = jwtMerchantId === env.ADMIN_ADDRESS;
+      if (includeDeleted && !isServiceAuth && !isAdminJwt) {
+        return reply
+          .code(403)
+          .send(
+            createErrorResponse(
+              ErrorCodes.FORBIDDEN,
+              "includeDeleted is restricted to admin callers",
+              { field: "includeDeleted" },
+            ),
+          );
+      }
+      const scopedMerchantId =
+        isServiceAuth || (isAdminJwt && includeDeleted)
+          ? requestedMerchantId
+          : jwtMerchantId;
 
-      const { startDate, endDate, includeDeleted } = query as any;
       const where: any = {};
       if (scopedMerchantId) {
         where.merchantId = scopedMerchantId;
@@ -3709,8 +4288,7 @@ fastify.get('/api/admin/auth/ip-score', {
         }
       }
 
-      // When includeDeleted is false, exclude settlements belonging to soft-deleted merchants.
-      // Service-auth callers (preValidation: [fastify.serviceAuth]) always see everything.
+      // Exclude settlements belonging to soft-deleted merchants unless explicitly requested.
       if (!includeDeleted) {
         where.merchant = { deletedAt: null };
       }
@@ -3741,8 +4319,24 @@ fastify.get('/api/admin/auth/ip-score', {
     },
     async (request, reply) => {
       const d = CreateSettlementBody.parse(request.body);
-      const merchant = await prisma.merchant.findUnique({
-        where: { id: d.merchantId },
+      const callerMerchantId =
+        (request as any).merchantId ??
+        (request.user as MerchantJwtPayload | undefined)?.merchantId;
+      const isAdmin = callerMerchantId === env.ADMIN_ADDRESS;
+
+      if (!isAdmin && (!callerMerchantId || callerMerchantId !== d.merchantId)) {
+        return reply
+          .code(403)
+          .send(
+            createErrorResponse(
+              ErrorCodes.FORBIDDEN,
+              "You do not have access to create settlements for this merchant",
+            ),
+          );
+      }
+
+      const merchant = await prisma.merchant.findFirst({
+        where: { id: d.merchantId, deletedAt: null },
       });
 
       if (!merchant) {
@@ -3806,12 +4400,12 @@ fastify.get('/api/admin/auth/ip-score', {
 
       // Validate each settlement item against merchant limits
       for (const item of items) {
-        const amount = parseFloat(item.amount);
+        const amount = new Prisma.Decimal(item.amount);
 
         // Check minimum settlement amount
         if (settings?.minSettlementAmount) {
-          const minAmount = parseFloat(settings.minSettlementAmount);
-          if (amount < minAmount) {
+          const minAmount = new Prisma.Decimal(settings.minSettlementAmount);
+          if (amount.lt(minAmount)) {
             return reply.code(422).send(
               createErrorResponse(
                 ErrorCodes.VALIDATION_ERROR,
@@ -3827,8 +4421,8 @@ fastify.get('/api/admin/auth/ip-score', {
 
         // Check maximum settlement amount
         if (settings?.maxSettlementAmount) {
-          const maxAmount = parseFloat(settings.maxSettlementAmount);
-          if (amount > maxAmount) {
+          const maxAmount = new Prisma.Decimal(settings.maxSettlementAmount);
+          if (amount.gt(maxAmount)) {
             return reply.code(422).send(
               createErrorResponse(
                 ErrorCodes.VALIDATION_ERROR,
@@ -3858,12 +4452,14 @@ fastify.get('/api/admin/auth/ip-score', {
         SELECT COALESCE(SUM(CAST("totalAmount" AS DECIMAL)), 0)::text as sum
         FROM "Settlement"
         WHERE "merchantId" = ${d.merchantId}
+        AND "status"::text NOT IN ('failed', 'cancelled', 'superseded')
+        AND "supersededById" IS NULL
         AND "initiatedAt" >= date_trunc('day', now())
       `;
 
-        const currentDailyTotal = aggregateResult?.[0]?.sum
-          ? parseFloat(aggregateResult[0].sum)
-          : 0;
+        const currentDailyTotal = new Prisma.Decimal(
+          aggregateResult?.[0]?.sum || "0",
+        );
         const queryDurationMs = Date.now() - startTimeMs;
         request.log.debug(
           { queryDurationMs, merchantId: d.merchantId },
@@ -3871,17 +4467,18 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         const requestTotal = items.reduce(
-          (sum: number, item: any) => sum + parseFloat(item.amount),
-          0,
+          (sum: Prisma.Decimal, item: any) =>
+            sum.plus(new Prisma.Decimal(item.amount)),
+          new Prisma.Decimal(0),
         );
-        const newDailyTotal = currentDailyTotal + requestTotal;
-        const dailyLimit = parseFloat(settings.dailySettlementLimit);
+        const newDailyTotal = currentDailyTotal.plus(requestTotal);
+        const dailyLimit = new Prisma.Decimal(settings.dailySettlementLimit);
 
-        if (newDailyTotal > dailyLimit) {
+        if (newDailyTotal.gt(dailyLimit)) {
           return reply.code(422).send(
             createErrorResponse(
               "QUOTA_EXCEEDED",
-              `Daily settlement limit exceeded. Current: ${currentDailyTotal}, Requested: ${requestTotal}, Limit: ${settings.dailySettlementLimit}`,
+              `Daily settlement limit exceeded. Current: ${currentDailyTotal.toString()}, Requested: ${requestTotal.toString()}, Limit: ${settings.dailySettlementLimit}`,
               {
                 currentDailyTotal: currentDailyTotal.toString(),
                 requestedAmount: requestTotal.toString(),
@@ -3921,6 +4518,93 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
+  // Settlement-engine capability proxies (#1190): expose authenticated
+  // merchant/admin access to bulk settlements, retry, batch status, and
+  // reconciliation without requiring callers to reach settlement-engine
+  // directly.
+  const proxySettlementRequest = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    run: () => Promise<{ status: number; body: unknown; contentType: string }>,
+  ) => {
+    try {
+      const result = await run();
+      return reply
+        .code(result.status)
+        .type(result.contentType)
+        .send(result.body);
+    } catch (err) {
+      if (err instanceof SettlementEngineUnavailableError) {
+        request.log.warn({ err }, "settlement-engine unavailable");
+        return reply
+          .code(504)
+          .send(
+            createErrorResponse(
+              ErrorCodes.GATEWAY_TIMEOUT,
+              "Settlement engine unavailable",
+            ),
+          );
+      }
+      throw err;
+    }
+  };
+
+  fastify.post(
+    "/api/settlements/bulk",
+    {
+      preValidation: [fastify.authenticate],
+      preHandler: [logRequestBody],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.bulkSettlement(request.body, request.headers),
+      ),
+  );
+
+  fastify.post<{ Params: { id: string } }>(
+    "/api/settlements/:id/retry",
+    {
+      preValidation: [fastify.authenticate],
+      preHandler: [logRequestBody],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.retrySettlement(request.params.id, request.headers),
+      ),
+  );
+
+  fastify.get<{ Params: { batchId: string } }>(
+    "/api/settlements/batch/:batchId/status",
+    {
+      preValidation: [fastify.authenticate],
+      config: { rateLimit: { max: 60, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.getBatchStatus(
+          request.params.batchId,
+          request.headers,
+        ),
+      ),
+  );
+
+  fastify.get(
+    "/api/settlements/reconcile",
+    {
+      preValidation: [fastify.authenticate],
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+    },
+    async (request, reply) =>
+      proxySettlementRequest(request, reply, () =>
+        settlementClient.reconcile(
+          (request.query ?? {}) as Record<string, string | undefined>,
+          request.headers,
+        ),
+      ),
+  );
+
   fastify.get(
     "/api/admin/audit-log",
     {
@@ -3928,27 +4612,23 @@ fastify.get('/api/admin/auth/ip-score', {
       config: { rateLimit: { max: 100, timeWindow: "1 minute" } },
     },
     async (request, reply) => {
-      const { page, limit } = PaginationQuery.parse(request.query ?? {});
-      const query = request.query as Record<string, string | undefined>;
+      const { page, limit, entityType, action, startDate, endDate } =
+        AuditLogQuery.parse(request.query ?? {});
       const where: Record<string, unknown> = {};
 
-      if (query.entityType) {
-        where.entityType = query.entityType;
+      if (entityType) {
+        where.entityType = entityType;
       }
-      if (query.action) {
-        where.action = query.action;
+      if (action) {
+        where.action = action;
       }
-      if (query.startDate || query.endDate) {
+      if (startDate || endDate) {
         where.createdAt = {};
-        if (query.startDate) {
-          (where.createdAt as Record<string, Date>).gte = new Date(
-            query.startDate,
-          );
+        if (startDate) {
+          (where.createdAt as Record<string, Date>).gte = new Date(startDate);
         }
-        if (query.endDate) {
-          (where.createdAt as Record<string, Date>).lte = new Date(
-            query.endDate,
-          );
+        if (endDate) {
+          (where.createdAt as Record<string, Date>).lte = new Date(endDate);
         }
       }
 
@@ -4000,10 +4680,17 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
-  async function proxyFxUpstream(
+  async function proxyDownstream(
     request: FastifyRequest,
     reply: FastifyReply,
     path: string,
+    baseUrl: string,
+    options: {
+      headers?: Record<string, string>;
+      body?: unknown;
+      /** Maps a successful JSON response before it is relayed to the caller. */
+      transform?: (payload: unknown) => unknown;
+    } = {},
   ) {
     if (path.startsWith('//') || path.includes('://')) {
       return reply
@@ -4018,7 +4705,7 @@ fastify.get('/api/admin/auth/ip-score', {
 
     let targetUrl: string;
     try {
-      targetUrl = new URL(path, env.FX_ENGINE_URL).toString();
+      targetUrl = new URL(path, baseUrl).toString();
       validateUpstreamUrl(targetUrl);
     } catch (err) {
       if (err instanceof SsrfRejectedError) {
@@ -4035,11 +4722,42 @@ fastify.get('/api/admin/auth/ip-score', {
       throw err;
     }
 
+    const init: RequestInit = {
+      method: request.method,
+      headers: options.headers ?? {},
+    };
+    if (options.body !== undefined) {
+      init.body = JSON.stringify(options.body);
+      (init.headers as Record<string, string>)["content-type"] =
+        "application/json";
+    }
+
     try {
-      const response = await fetchUpstream(request, targetUrl, {}, request.log);
+      const response = await fetchUpstream(
+        request,
+        targetUrl,
+        init,
+        request.log,
+        undefined,
+        undefined,
+        undefined,
+        { trusted: true },
+      );
       const body = await response.text();
       const contentType =
         response.headers.get("content-type") ?? "application/json";
+      if (options.transform && response.ok) {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(body);
+        } catch {
+          return reply.code(response.status).type(contentType).send(body);
+        }
+        return reply
+          .code(response.status)
+          .type(contentType)
+          .send(options.transform(payload));
+      }
       return reply.code(response.status).type(contentType).send(body);
     } catch (err) {
       if (err instanceof UpstreamTimeoutError) {
@@ -4053,10 +4771,17 @@ fastify.get('/api/admin/auth/ip-score', {
     }
   }
 
+  async function proxyFxUpstream(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    path: string,
+  ) {
+    return proxyDownstream(request, reply, path, env.FX_ENGINE_URL);
+  }
+
   fastify.get("/api/rates", async (request, reply) => {
-    const result = await proxyFxUpstream(request, reply, "/api/rates");
     reply.header("Cache-Control", "public, max-age=60");
-    return result;
+    return proxyFxUpstream(request, reply, "/api/rates");
   });
   fastify.get("/api/currencies", async (request, reply) =>
     proxyFxUpstream(request, reply, "/api/currencies"),
@@ -4074,7 +4799,15 @@ fastify.get('/api/admin/auth/ip-score', {
       // database on cache miss or Redis failure.
       const cached = await redis.get("supported-assets").catch(() => null);
       if (cached) {
-        return { data: JSON.parse(cached) };
+        try {
+          return { data: JSON.parse(cached) };
+        } catch (error) {
+          request.log.warn(
+            { error, key: "supported-assets" },
+            "Evicting corrupt supported-assets Redis cache entry",
+          );
+          await redis.del("supported-assets").catch(() => {});
+        }
       }
 
       const assets = await prisma.supportedAsset.findMany({
@@ -4129,10 +4862,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the new asset is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return reply.code(201).send({ data: asset });
       } catch (error: any) {
@@ -4164,9 +4894,19 @@ fastify.get('/api/admin/auth/ip-score', {
     "/api/admin/assets/:code",
     {
       preValidation: [fastify.serviceAuth],
+      schema: {
+        params: {
+          type: "object",
+          required: ["code"],
+          properties: {
+            code: { type: "string", pattern: "^[A-Za-z0-9]{1,12}$" },
+          },
+        },
+      },
     },
     async (request, reply) => {
-      const { code } = request.params as { code: string };
+      const { code: rawCode } = request.params as { code: string };
+      const code = rawCode.toUpperCase();
       const body = UpdateSupportedAssetBody.parse(request.body);
 
       try {
@@ -4188,10 +4928,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the update is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return { data: asset };
       } catch (error: any) {
@@ -4218,9 +4955,19 @@ fastify.get('/api/admin/auth/ip-score', {
     "/api/admin/assets/:code",
     {
       preValidation: [fastify.serviceAuth],
+      schema: {
+        params: {
+          type: "object",
+          required: ["code"],
+          properties: {
+            code: { type: "string", pattern: "^[A-Za-z0-9]{1,12}$" },
+          },
+        },
+      },
     },
     async (request, reply) => {
-      const { code } = request.params as { code: string };
+      const { code: rawCode } = request.params as { code: string };
+      const code = rawCode.toUpperCase();
 
       try {
         const before = await prisma.supportedAsset.delete({
@@ -4236,10 +4983,7 @@ fastify.get('/api/admin/auth/ip-score', {
         );
 
         // Invalidate asset caches so the deletion is visible immediately.
-        await Promise.all([
-          redis.del("supported-assets").catch(() => {}),
-          redis.del("supported-asset-codes").catch(() => {}),
-        ]);
+        await redis.del("supported-assets").catch(() => {});
 
         return reply.code(204).send();
       } catch (error: any) {
@@ -4261,113 +5005,341 @@ fastify.get('/api/admin/auth/ip-score', {
     },
   );
 
-  fastify.get("/api/quote", async (request, reply) => {
-    const query = new URLSearchParams(
-      request.query as Record<string, string>,
-    ).toString();
-    const path = query ? `/api/quote?${query}` : "/api/quote";
-    return proxyFxUpstream(request, reply, path);
-  });
+  fastify.get(
+    "/api/quote",
+    {
+      schema: {
+        querystring: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          properties: {
+            from: { type: "string" },
+            to: { type: "string" },
+            amount: { type: "string" },
+            slippageBps: { type: "string" },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const query = new URLSearchParams(
+        request.query as Record<string, string>,
+      ).toString();
+      const path = query ? `/api/quote?${query}` : "/api/quote";
+      return proxyFxUpstream(request, reply, path);
+    },
+  );
+
+  // ============================================================================
+  // DOWNSTREAM PROXY ROUTES (#1192)
+  // ============================================================================
+
+  // Authenticated gateway access to the fx-engine and indexer flows that were
+  // previously only reachable by calling those services directly.
+
+  // GET /api/rates/history — historical FX rate lookup
+  fastify.get(
+    "/api/rates/history",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const query = new URLSearchParams(
+        request.query as Record<string, string>,
+      ).toString();
+      const path = query ? `/api/rates/history?${query}` : "/api/rates/history";
+      return proxyDownstream(request, reply, path, env.FX_ENGINE_URL);
+    },
+  );
+
+  // POST /api/quote/verify — verify a cached FX quote before using it
+  fastify.post(
+    "/api/quote/verify",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) =>
+      proxyDownstream(request, reply, "/api/quote/verify", env.FX_ENGINE_URL, {
+        body: request.body,
+      }),
+  );
+
+  const indexerAuthHeaders: Record<string, string> = env.INTER_SERVICE_SECRET
+    ? { "x-service-token": env.INTER_SERVICE_SECRET }
+    : {};
+
+  // GET /api/events — list indexed on-chain events
+  fastify.get(
+    "/api/events",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const query = new URLSearchParams(
+        request.query as Record<string, string>,
+      ).toString();
+      const path = query ? `/api/events?${query}` : "/api/events";
+      return proxyDownstream(request, reply, path, env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+      });
+    },
+  );
+
+  // GET /api/webhooks — list the caller's webhook subscriptions
+  fastify.get(
+    "/api/webhooks",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      return proxyDownstream(request, reply, "/api/webhooks", env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+        // The indexer lists every subscription; expose only the caller's own.
+        transform: (body) =>
+          Array.isArray(body)
+            ? body.filter(
+                (sub: { merchantId?: string | null }) =>
+                  sub?.merchantId === payload.merchantId,
+              )
+            : body,
+      });
+    },
+  );
+
+  // POST /api/webhooks — register a webhook subscription for the caller
+  fastify.post(
+    "/api/webhooks",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      return proxyDownstream(request, reply, "/api/webhooks", env.INDEXER_URL, {
+        headers: indexerAuthHeaders,
+        // A subscription always belongs to the authenticated merchant.
+        body: { ...body, merchantId: payload.merchantId },
+      });
+    },
+  );
+
+  // DELETE /api/webhooks/:id — unsubscribe a webhook
+  fastify.delete<{ Params: { id: string } }>(
+    "/api/webhooks/:id",
+    {
+      preValidation: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const payload = request.user as MerchantJwtPayload;
+      const { id } = request.params;
+      if (!WEBHOOK_SUBSCRIPTION_ID_PATTERN.test(id)) {
+        return reply
+          .code(400)
+          .send(
+            createErrorResponse(
+              ErrorCodes.VALIDATION_ERROR,
+              "Invalid webhook id: must be a UUID or a legacy wh_<id>",
+            ),
+          );
+      }
+      return proxyDownstream(
+        request,
+        reply,
+        `/api/webhooks/${encodeURIComponent(id)}`,
+        env.INDEXER_URL,
+        {
+          // The indexer enforces ownership from the caller's merchant identity.
+          headers: {
+            ...indexerAuthHeaders,
+            "x-merchant-id": payload.merchantId ?? "",
+          },
+        },
+      );
+    },
+  );
 
   return fastify;
 }
 
 // ─── Warmup ─────────────────────────────────────────────────────────────────
 
-interface DownstreamService {
+export interface DownstreamService {
   name: string;
   healthUrl: string;
+  capabilityUrl: string;
+  serviceToken?: string;
 }
 
-function getDownstreamServices(env: Env): DownstreamService[] {
+export function getDownstreamServices(env: Env): DownstreamService[] {
   return [
-    { name: "fx-engine", healthUrl: `${env.FX_ENGINE_URL}/api/health` },
-    { name: "indexer", healthUrl: `${env.INDEXER_URL}/api/health` },
+    {
+      name: "fx-engine",
+      healthUrl: `${env.FX_ENGINE_URL}/api/health`,
+      capabilityUrl: `${env.FX_ENGINE_URL}/api/currencies`,
+    },
+    {
+      name: "indexer",
+      healthUrl: `${env.INDEXER_URL}/api/health`,
+      capabilityUrl: `${env.INDEXER_URL}/api/events?limit=1`,
+      serviceToken: env.INTER_SERVICE_SECRET,
+    },
+    {
+      name: "settlement-engine",
+      healthUrl: `${env.SETTLEMENT_ENGINE_URL}/api/health`,
+      capabilityUrl: `${env.SETTLEMENT_ENGINE_URL}/api/settlements?limit=1`,
+      serviceToken: env.INTER_SERVICE_SECRET,
+    },
   ];
 }
 
 /**
  * Make best-effort warmup requests to downstream services so their caches,
  * connection pools, and health state are ready before the gateway accepts
- * traffic. Each call carries a unique x-trace-id so operators can correlate
- * startup events across services.
+ * traffic. Each probe carries a unique x-trace-id so operators can correlate
+ * startup events across services, and runs both the liveness ping and a
+ * work-bearing capability endpoint so schema/DB drift is visible at startup.
  *
  * Errors are logged but never thrown — a downstream that is still warming up
  * should not prevent the gateway from starting.
  */
-async function warmupDownstreamServices(
+export async function warmupDownstreamServices(
   env: Env,
   logger: FastifyBaseLogger,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
   const services = getDownstreamServices(env);
 
-  await Promise.allSettled(
-    services.map(async (svc) => {
-      const traceId = crypto.randomUUID();
-      const startTime = Date.now();
-
-      try {
-        const response = await fetch(svc.healthUrl, {
-          headers: { "x-trace-id": traceId },
-          signal: AbortSignal.timeout(5_000),
-        });
-        const durationMs = Date.now() - startTime;
-        logger.info(
-          {
-            traceId,
-            targetService: svc.name,
-            statusCode: response.status,
-            durationMs,
-          },
-          "Warmup completed",
-        );
-      } catch (err) {
-        const durationMs = Date.now() - startTime;
-        logger.warn(
-          { traceId, targetService: svc.name, durationMs, err },
-          "Warmup failed — downstream may not be ready",
-        );
-      }
-    }),
-  );
+  await checkDownstreamReadiness(services, {
+    fetchImpl,
+    logger: {
+      info: (obj, msg) => logger.info(obj as object, msg),
+      warn: (obj, msg) => logger.warn(obj as object, msg),
+    },
+  });
 }
 
 // Graceful shutdown
 let mainApp: ReturnType<typeof Fastify> | null = null;
 let metricsServer: ReturnType<typeof startMetricsServer> | null = null;
 let mainWebhookQueue: ReturnType<typeof createWebhookQueue> | null = null;
+let redisMemoryMonitor: ReturnType<typeof startRedisMemoryMonitor> | null = null;
+let mainWebhookWorker: ReturnType<typeof createWebhookWorker> | null = null;
 let shuttingDown = false;
 
-async function shutdown(signal: string) {
+export function setSharedPgPool(pool: pg.Pool | null): void {
+  sharedPgPool = pool;
+}
+
+export function getSharedPgPool(): pg.Pool | null {
+  return sharedPgPool;
+}
+
+export function setSharedRedis(client: ReturnType<typeof createRedisClient> | null): void {
+  sharedRedis = client;
+}
+
+export function getSharedRedis(): ReturnType<typeof createRedisClient> | null {
+  return sharedRedis;
+}
+
+export function setMainApp(app: ReturnType<typeof Fastify> | null): void {
+  mainApp = app;
+}
+
+export function getMainApp(): ReturnType<typeof Fastify> | null {
+  return mainApp;
+}
+
+export function resetShutdownStateForTests(): void {
+  shuttingDown = false;
+}
+
+export async function shutdown(signal: string, exitProcess: boolean = true) {
   if (shuttingDown) return;
   shuttingDown = true;
 
-  const app = mainApp!;
-  app.log.info(`Received ${signal}, shutting down gracefully...`);
+  const app = mainApp;
+  app?.log.info(`Received ${signal}, shutting down gracefully...`);
 
   try {
     // Stop crons first so no new jobs are enqueued
     stopAbandonedPaymentsCron();
     stopIdempotencyKeyCleanupCron();
 
+    // Stop the Redis memory monitor (#1205) so no timer outlives shutdown
+    if (redisMemoryMonitor) {
+      redisMemoryMonitor.stop();
+      redisMemoryMonitor = null;
+    }
+
+    // Drain the webhook worker, then close the queue, before Prisma disconnect
+    if (mainWebhookWorker) {
+      await mainWebhookWorker.close().catch((err: unknown) => {
+        app?.log.warn({ err }, "Webhook worker close failed during shutdown (non-fatal)");
+      });
+      mainWebhookWorker = null;
+    }
+
     // Close the webhook queue after crons stop, before Prisma disconnect
     if (mainWebhookQueue) {
       await mainWebhookQueue.close().catch((err: unknown) => {
-        app.log.warn({ err }, "Webhook queue close failed during shutdown (non-fatal)");
+        app?.log.warn({ err }, "Webhook queue close failed during shutdown (non-fatal)");
       });
+      mainWebhookQueue = null;
     }
 
-    await app.close();
+    if (app) {
+      await app.close().catch(() => {});
+    }
     if (metricsServer) {
       await new Promise<void>((resolve) =>
         metricsServer!.close(() => resolve()),
       );
     }
-    await getDefaultPrisma().$disconnect();
-    process.exit(0);
+    if (defaultPrisma) {
+      await defaultPrisma.$disconnect().catch(() => {});
+    }
+
+    // Cleanly close pg.Pool
+    if (sharedPgPool) {
+      await sharedPgPool.end().catch((err: unknown) => {
+        app?.log.warn({ err }, "pg.Pool end failed during shutdown (non-fatal)");
+      });
+      sharedPgPool = null;
+    }
+
+    // Cleanly close sharedRedis
+    if (sharedRedis) {
+      try {
+        if (typeof (sharedRedis as any).quit === "function") {
+          await (sharedRedis as any).quit();
+        } else if (typeof (sharedRedis as any).disconnect === "function") {
+          (sharedRedis as any).disconnect();
+        }
+      } catch {
+        if (typeof (sharedRedis as any).disconnect === "function") {
+          (sharedRedis as any).disconnect();
+        }
+      }
+      sharedRedis = null;
+    }
+
+    // Cleanly clear shared Redis clients
+    await clearSharedRedisClients().catch((err: unknown) => {
+      app?.log.warn({ err }, "clearSharedRedisClients failed during shutdown (non-fatal)");
+    });
+
+    if (exitProcess) {
+      process.exit(0);
+    }
   } catch (err) {
-    app.log.error(err, "Error during shutdown");
-    process.exit(1);
+    app?.log.error(err, "Error during shutdown");
+    if (exitProcess) {
+      process.exit(1);
+    } else {
+      throw err;
+    }
   }
 }
 
@@ -4402,18 +5374,37 @@ const start = async () => {
     await warmupDownstreamServices(env, app.log);
 
     // #387 — Redis memory monitoring
-    startRedisMemoryMonitor(redis, app.log);
+    redisMemoryMonitor = startRedisMemoryMonitor(redis, app.log);
 
     if (process.env.NODE_ENV !== "test") {
       const webhookQueue = createWebhookQueue("gateway-expired-webhooks", {
         url: env.REDIS_URL,
       });
       mainWebhookQueue = webhookQueue;
+      const webhookWorker = createWebhookWorker(
+        "gateway-expired-webhooks",
+        {
+          url: env.REDIS_URL,
+          maxRetriesPerRequest: null,
+        },
+        {
+          logger: {
+            info: (obj: Record<string, unknown>, msg: string) =>
+              app.log.info(obj, msg),
+            warn: (obj: Record<string, unknown>, msg: string) =>
+              app.log.warn(obj, msg),
+            error: (obj: Record<string, unknown>, msg: string) =>
+              app.log.error(obj, msg),
+          },
+        },
+      );
+      mainWebhookWorker = webhookWorker;
       startAbandonedPaymentsCron(
         prisma,
         app.log,
         env.PAYMENT_ABANDONMENT_HOURS,
         webhookQueue,
+        redis,
       );
       startIdempotencyKeyCleanupCron(prisma, app.log, { redis });
     }
@@ -4430,7 +5421,7 @@ const isDirectRun = Boolean(
     process.argv[1].endsWith("index.js")),
 );
 if (isDirectRun) {
-  mainApp = buildApp();
+  mainApp = await buildApp();
   installCrashHandlers(mainApp.log);
 
   // Served on its own port (see startMetricsServer), not the application

@@ -18,7 +18,7 @@ test('createErrorResponse includes details when provided', (t) => {
 });
 
 test('a Zod failure on gateway route returns a 400 VALIDATION_ERROR with reqId in body', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
 
   const res = await app.inject({
     method: 'POST',

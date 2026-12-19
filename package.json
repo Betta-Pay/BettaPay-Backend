@@ -12,16 +12,17 @@
     "dev": "pnpm --parallel --filter './services/*' dev",
     "build": "pnpm --filter './shared/*' build && pnpm --filter './services/*' build",
     "type-check": "pnpm -r type-check",
-    "lint": "node scripts/check-source-integrity.mjs && pnpm -r --if-present lint",
+    "lint": "node scripts/check-source-integrity.mjs && node scripts/lint.mjs scripts && pnpm -r --if-present lint",
     "gateway:dev": "pnpm --filter api-gateway dev",
     "fx:dev": "pnpm --filter fx-engine dev",
     "settlement:dev": "pnpm --filter settlement-engine dev",
     "indexer:dev": "pnpm --filter indexer dev",
     "clean": "pnpm -r clean && rm -rf node_modules",
-    "test": "pnpm --filter @bettapay/validation test && pnpm --filter @bettapay/webhook-delivery test && pnpm --filter api-gateway test && cross-env TS_NODE_TRANSPILE_ONLY=true node --loader ts-node/esm test/env-template-parity.test.ts && cross-env TS_NODE_TRANSPILE_ONLY=true node --loader ts-node/esm test/migration-timestamps.test.ts && cross-env TS_NODE_TRANSPILE_ONLY=true node --loader ts-node/esm test/source-integrity.test.ts && cross-env TS_NODE_TRANSPILE_ONLY=true node --loader ts-node/esm test/seed-idempotency.test.ts",
+    "test": "pnpm --filter @bettapay/validation test && pnpm --filter @bettapay/webhook-delivery test && pnpm --filter api-gateway test && node --experimental-test-coverage --import ./scripts/test-env.mjs --loader ts-node/esm --test --test-concurrency=1 test/env-template-parity.test.ts test/migration-timestamps.test.ts test/source-integrity.test.ts test/seed-idempotency.test.ts",
     "test:load": "k6 run test/load/gateway-scenarios.js",
     "test:load:settlement": "k6 run test/load/settlement-creation.js",
-    "test:mutation": "pnpm -w dlx @stryker-mutator/core@10.2.0 run"
+    "test:mutation": "pnpm -w dlx stryker run",
+    "test:e2e": "node scripts/run-integration-stack.mjs"
   },
   "devDependencies": {
     "@fastify/swagger": "^9.9.0",

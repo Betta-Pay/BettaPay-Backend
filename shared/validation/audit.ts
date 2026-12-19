@@ -22,48 +22,36 @@ export function parseTrustedProxyCount(raw: string | undefined): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+function parseForwardedFor(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value.join(',') : value;
+  if (typeof raw !== 'string') return [];
+  return raw.split(',').map((hop) => hop.trim()).filter(Boolean);
+}
+
+function parseRealIp(value: unknown): string {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return typeof raw === 'string' ? raw.split(',')[0].trim() : '';
+}
+
 /**
- * Extract the real client IP from a request, honoring a configured number of
- * trusted reverse-proxy hops (#621).
- *
- * X-Forwarded-For (and X-Real-IP) are entirely attacker-controlled unless
- * something in front of this process is known to overwrite/append to them
- * honestly. With trustedProxyCount = 0 (the default), neither header is
- * consulted — the request's own transport-layer address (request.ip) is
- * used, which the client cannot spoof. With trustedProxyCount = N, the
- * X-Forwarded-For chain is combined with request.ip into one hop list
- * [xff-entries..., request.ip] and the client is taken to be the entry N
- * positions in from the right — i.e. the entries a chain of N trusted
- * proxies would have appended are stripped off, mirroring Express's/
- * Fastify's `trust proxy: N` semantics.
+ * Read Fastify's resolved client address. `trustProxy` is configured on the
+ * server from TRUSTED_PROXY_COUNT, so forwarded headers have already been
+ * interpreted consistently before any rate-limit, reputation, or audit use.
  */
 export function getClientIp(
   request: AuditLogRequestLike,
-  trustedProxyCount: number = parseTrustedProxyCount(process.env.TRUSTED_PROXY_COUNT),
+  trustedProxyCount?: number,
 ): string {
-  const fallback = request.ip ?? '';
-  if (trustedProxyCount <= 0) return fallback;
+  const peerIp = typeof request.ip === 'string' ? request.ip.trim() : '';
+  if (trustedProxyCount === undefined || trustedProxyCount <= 0) return peerIp;
 
-  const forwardedFor = request.headers?.['x-forwarded-for'];
-  const rawForwardedFor = Array.isArray(forwardedFor) ? forwardedFor.join(',') : forwardedFor;
-
-  if (typeof rawForwardedFor === 'string' && rawForwardedFor.trim()) {
-    const hops = rawForwardedFor
-      .split(',')
-      .map((hop) => hop.trim())
-      .filter(Boolean);
-    const chain = [...hops, fallback];
-    const clientIndex = Math.max(0, chain.length - 1 - trustedProxyCount);
-    return chain[clientIndex] || fallback;
+  const hops = parseForwardedFor(request.headers?.['x-forwarded-for']);
+  if (hops.length > 0) {
+    const chain = [...hops, peerIp];
+    return chain[Math.max(0, chain.length - 1 - trustedProxyCount)] || peerIp;
   }
 
-  const realIp = request.headers?.['x-real-ip'];
-  const rawRealIp = Array.isArray(realIp) ? realIp[0] : realIp;
-  if (typeof rawRealIp === 'string' && rawRealIp.trim()) {
-    return rawRealIp.trim();
-  }
-
-  return fallback;
+  return parseRealIp(request.headers?.['x-real-ip']) || peerIp;
 }
 
 function getRequestIp(request?: AuditLogRequestLike | null): string | null {
@@ -97,11 +85,58 @@ function getActorFromRequest(request?: AuditLogRequestLike | null): {
   return { actorId: null, actorType: null };
 }
 
-function serializeChanges(changes: unknown): Record<string, unknown> | null {
+const SENSITIVE_AUDIT_KEYS = new Set([
+  'secret',
+  'signingsecret',
+  'signing_secret',
+  'password',
+  'token',
+]);
+
+function isSensitiveAuditKey(key: string): boolean {
+  return SENSITIVE_AUDIT_KEYS.has(key.toLowerCase());
+}
+
+function redactSensitiveAudit(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    if (typeof value === 'bigint') {
+      return value.toString();
+    }
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitiveAudit(item));
+  }
+
+  const result: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (isSensitiveAuditKey(key)) {
+      result[key] = '[REDACTED]';
+    } else {
+      result[key] = redactSensitiveAudit(val);
+    }
+  }
+  return result;
+}
+
+function bigintJsonReplacer(_key: string, value: unknown): unknown {
+  if (typeof value === 'bigint') {
+    return value.toString();
+  }
+  return value;
+}
+
+export function serializeChanges(changes: unknown): Record<string, unknown> | null {
   if (changes === undefined || changes === null) return null;
 
+  if (typeof changes === 'bigint') {
+    return { value: changes.toString() };
+  }
+
   if (typeof changes === 'object') {
-    return JSON.parse(JSON.stringify(changes)) as Record<string, unknown>;
+    const redacted = redactSensitiveAudit(changes);
+    return JSON.parse(JSON.stringify(redacted, bigintJsonReplacer)) as Record<string, unknown>;
   }
 
   return { value: changes };

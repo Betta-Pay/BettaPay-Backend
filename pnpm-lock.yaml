@@ -36,7 +36,7 @@ importers:
         version: 7.9.0(prisma@7.9.0(@types/node@20.19.43)(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@5.9.3))(typescript@5.9.3)
       '@stellar/stellar-sdk':
         specifier: ^16.0.1
-        version: 16.0.1
+        version: 16.0.1(debug@4.4.3)
       bullmq:
         specifier: ^5.78.0
         version: 5.80.10
@@ -112,7 +112,7 @@ importers:
         version: 7.9.0(prisma@7.9.0(@types/node@20.19.43)(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@5.9.3))(typescript@5.9.3)
       '@stellar/stellar-sdk':
         specifier: ^16.0.1
-        version: 16.0.1
+        version: 16.0.1(debug@4.4.3)
       bullmq:
         specifier: ^5.79.1
         version: 5.80.10
@@ -231,7 +231,7 @@ importers:
         version: 7.9.0(prisma@7.9.0(@types/node@20.19.43)(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@5.9.3))(typescript@5.9.3)
       '@stellar/stellar-sdk':
         specifier: ^16.0.1
-        version: 16.0.1
+        version: 16.0.1(debug@4.4.3)
       bullmq:
         specifier: '*'
         version: 5.80.10
@@ -275,6 +275,9 @@ importers:
       '@bettapay/shared-types':
         specifier: workspace:^
         version: link:../../shared/types
+      '@bettapay/stellar-utils':
+        specifier: workspace:*
+        version: link:../../shared/stellar-utils
       '@bettapay/validation':
         specifier: workspace:*
         version: link:../../shared/validation
@@ -298,7 +301,10 @@ importers:
         version: 7.9.0
       '@prisma/client':
         specifier: ^7.8.0
-        version: 7.9.0(prisma@7.9.0(@types/node@20.19.43)(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@5.9.3))(typescript@5.9.3)
+        version: 7.9.0(prisma@7.9.0(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@5.9.3))(typescript@5.9.3)
+      '@stellar/stellar-sdk':
+        specifier: ^16.0.1
+        version: 16.0.1(debug@4.4.3)
       bignumber.js:
         specifier: ^9.1.0
         version: 9.3.1
@@ -347,7 +353,7 @@ importers:
     dependencies:
       '@stellar/stellar-sdk':
         specifier: ^16.0.1
-        version: 16.0.1
+        version: 16.0.1(debug@4.4.3)
 
   shared/types:
     dependencies:
@@ -376,6 +382,9 @@ importers:
 
   shared/webhook-delivery:
     dependencies:
+      '@bettapay/validation':
+        specifier: workspace:^
+        version: link:../validation
       bullmq:
         specifier: ^5.79.1
         version: 5.80.10
@@ -2599,12 +2608,12 @@ snapshots:
 
   '@stellar/js-xdr@4.0.0': {}
 
-  '@stellar/stellar-sdk@16.0.1':
+  '@stellar/stellar-sdk@16.0.1(debug@4.4.3)':
     dependencies:
       '@noble/ed25519': 3.1.0
       '@noble/hashes': 2.2.0
       '@stellar/js-xdr': 4.0.0
-      axios: 1.22.0
+      axios: 1.16.1(debug@4.4.3)
       base32.js: 0.1.0
       bignumber.js: 11.1.5
       buffer: 6.0.3
@@ -2849,9 +2858,9 @@ snapshots:
 
   aws-ssl-profiles@1.1.2: {}
 
-  axios@1.22.0:
+  axios@1.16.1(debug@4.4.3):
     dependencies:
-      follow-redirects: 1.16.3
+      follow-redirects: 1.16.0(debug@4.4.3)
       form-data: 4.0.6
       https-proxy-agent: 5.0.1
     transitivePeerDependencies:
@@ -3354,7 +3363,9 @@ snapshots:
       fast-querystring: 1.1.2
       safe-regex2: 5.1.1
 
-  follow-redirects@1.16.3: {}
+  follow-redirects@1.16.0(debug@4.4.3):
+    optionalDependencies:
+      debug: 4.4.3
 
   for-each@0.3.5:
     dependencies:

@@ -28,9 +28,9 @@ process.env.AUTH_IP_THRESHOLD = '1000000';
 
 // ── Client IP resolution ───────────────────────────────────────────────────
 
-test('resolveClientIp prefers the leftmost X-Forwarded-For entry', (t) => {
-  t.equal(resolveClientIp('203.0.113.7, 10.0.0.1', '10.0.0.1'), '203.0.113.7', 'proxy chain');
-  t.equal(resolveClientIp(['203.0.113.7'], '10.0.0.1'), '203.0.113.7', 'header sent as an array');
+test('resolveClientIp uses Fastify IP and ignores untrusted forwarded headers', (t) => {
+  t.equal(resolveClientIp('203.0.113.7, 10.0.0.1', '10.0.0.1'), '10.0.0.1', 'spoofed proxy chain');
+  t.equal(resolveClientIp(['203.0.113.7'], '10.0.0.1'), '10.0.0.1', 'array-valued spoofed header');
   t.equal(resolveClientIp(undefined, '10.0.0.1'), '10.0.0.1', 'falls back to the socket address');
   t.equal(resolveClientIp('', '10.0.0.1'), '10.0.0.1', 'ignores an empty header');
   t.equal(resolveClientIp('  , 10.0.0.1', '10.0.0.1'), '10.0.0.1', 'ignores a blank first entry');
@@ -127,7 +127,7 @@ test('rateLimitIdentityOf verifies a token once and memoizes the result', (t) =>
   const second = rateLimitIdentityOf(request, verify);
 
   t.equal(first.merchantId, 'merchant-a', 'merchant resolved from the token');
-  t.equal(first.ip, '203.0.113.7', 'IP resolved through the proxy header');
+  t.equal(first.ip, '10.0.0.1', 'IP comes from Fastify request.ip, not the header');
   t.equal(second, first, 'the same identity object is reused');
   t.equal(verifications, 1, 'the token is verified once per request');
   t.end();
@@ -336,7 +336,7 @@ test('the nested per-IP ceiling caps merchants sharing one address', async (t) =
 // ── The real gateway ───────────────────────────────────────────────────────
 
 test('the gateway keys its own limits per merchant', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
 
   const tokenA = app.jwt.sign({ merchantId: 'merchant-a', ownerId: 'owner-a', jti: 'jti-a' });
@@ -347,7 +347,7 @@ test('the gateway keys its own limits per merchant', async (t) => {
       method: 'POST',
       url: '/api/auth/challenge',
       headers: { 'x-forwarded-for': NAT_IP, authorization: `Bearer ${token}`, 'x-csrf-check': '1' },
-      payload: { address: 'GTESTADDRESS' },
+      payload: { address: 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H' },
     });
 
   const first = await call(tokenA);
@@ -377,7 +377,7 @@ test('the gateway keys its own limits per merchant', async (t) => {
 });
 
 test('the gateway enforces its per-route limit per merchant', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
 
   // /api/auth/wallet/verify carries a 30-per-minute route override.
@@ -420,7 +420,7 @@ test('the gateway enforces its per-route limit per merchant', async (t) => {
 });
 
 test('the gateway keys anonymous traffic per IP', async (t) => {
-  const app = buildApp({ prisma: createMockPrisma() as any, logger: false });
+  const app = await buildApp({ prisma: createMockPrisma() as any, logger: false });
   await app.ready();
 
   const call = (ip: string) =>
@@ -428,7 +428,7 @@ test('the gateway keys anonymous traffic per IP', async (t) => {
       method: 'POST',
       url: '/api/auth/challenge',
       headers: { 'x-forwarded-for': ip, 'x-csrf-check': '1' },
-      payload: { address: 'GTESTADDRESS' },
+      payload: { address: 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H' },
     });
 
   const first = await call(NAT_IP);
