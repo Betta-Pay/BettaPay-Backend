@@ -893,6 +893,10 @@ export function buildApp(opts: AppOptions = {}) {
     },
   });
 
+  // #386 — exponential backoff retry strategy
+  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
+  sharedRedis = redis;
+
   registerRequestId(fastify);
   registerErrorHandler(fastify);
   registerTracing(fastify);
@@ -1617,13 +1621,15 @@ export function buildApp(opts: AppOptions = {}) {
   });
 
   // --- Wallet Auth Challenge Store ----------------------------------------------
-  // #386 — exponential backoff retry strategy
-  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
-  sharedRedis = redis;
 
   const domainEvents =
     opts.domainEventsQueue ??
-    new Queue("domain-events", { connection: redis });
+    new Queue("domain-events", {
+      connection: {
+        url: env.REDIS_URL,
+        maxRetriesPerRequest: null,
+      },
+    });
 
   if (typeof (domainEvents as any)?.on === "function") {
     (domainEvents as any).on("error", (err: unknown) => {
