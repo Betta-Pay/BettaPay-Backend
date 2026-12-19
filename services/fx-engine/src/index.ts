@@ -1717,6 +1717,7 @@ fastify.get(
         result: quote.result,
         rate: quote.rate,
         slippageBps: quote.slippageBps,
+        issuedAt: quote.createdAt,
         expiresAt: quote.expiresAt,
         rateBatchId: quote.rateBatchId,
         unroundedRate: resolved.rate,
@@ -1963,14 +1964,10 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
     const stored = JSON.parse(raw) as StoredQuote;
     const now = Date.now();
 
-    // Quote age validation
-    const createdAt = stored.expiresAt - QUOTE_TTL_MS;
-    const quoteAge = now - createdAt;
-    if (quoteAge < env.QUOTE_MIN_AGE_MS) {
-      return reply
-        .code(400)
-        .send(createErrorResponse(ErrorCodes.QUOTE_TOO_YOUNG, "Quote too young"));
-    }
+    // Quote age validation — prefer the persisted issuedAt so a quote can be
+    // verified immediately after it is created (no artificial minimum age).
+    const issuedAt = stored.issuedAt ?? stored.expiresAt - QUOTE_TTL_MS;
+    const quoteAge = now - issuedAt;
     if (quoteAge > env.QUOTE_MAX_LIFETIME_MS) {
       return reply
         .code(400)

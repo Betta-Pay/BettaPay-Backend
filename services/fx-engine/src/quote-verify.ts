@@ -11,6 +11,7 @@ export interface StoredQuote {
   result: string;
   rate: string;
   slippageBps: number;
+  issuedAt?: number; // Unix ms — quote creation time (absent on legacy quotes)
   expiresAt: number; // Unix ms — quote validity cutoff
   rateBatchId: string;
   unroundedRate?: number;
@@ -104,14 +105,10 @@ export function createVerifyQuoteHandler(deps: VerifyQuoteDeps) {
 
     const now = deps.now ? deps.now() : Date.now();
 
-    // Quote age validation
-    const createdAt = stored.expiresAt - deps.quoteTtlMs;
-    const quoteAge = now - createdAt;
-    if (quoteAge < deps.quoteMinAgeMs) {
-      return reply
-        .code(400)
-        .send(createErrorResponse(ErrorCodes.QUOTE_TOO_YOUNG, "Quote too young"));
-    }
+    // Quote age validation — prefer the persisted issuedAt so a quote can be
+    // verified immediately after it is created (no artificial minimum age).
+    const issuedAt = stored.issuedAt ?? stored.expiresAt - deps.quoteTtlMs;
+    const quoteAge = now - issuedAt;
     if (quoteAge > deps.quoteMaxLifetimeMs) {
       return reply
         .code(400)
