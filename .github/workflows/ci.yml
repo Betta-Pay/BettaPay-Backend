@@ -68,6 +68,23 @@ jobs:
   type-check:
     runs-on: ubuntu-latest
     needs: lint
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bettapay_typecheck
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bettapay_typecheck
+      SHADOW_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bettapay_typecheck_shadow
     steps:
       - uses: actions/checkout@v4
 
@@ -99,8 +116,14 @@ jobs:
       - name: Validate Prisma schema
         run: pnpm exec prisma validate
 
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Create shadow database
+        run: psql "$DATABASE_URL" -c "CREATE DATABASE bettapay_typecheck_shadow;"
+
       - name: Check migration consistency
-        run: pnpm exec prisma migrate diff --from-empty --to-schema prisma/schema.prisma
+        run: pnpm exec prisma migrate diff --from-migrations prisma/migrations --to-schema prisma/schema.prisma --exit-code
 
       - name: Build packages
         run: pnpm build
@@ -168,7 +191,7 @@ jobs:
         run: pnpm exec prisma generate
 
       - name: Apply database schema
-        run: pnpm exec prisma db push
+        run: pnpm exec prisma migrate deploy
 
       - name: Build project
         run: pnpm build
@@ -176,6 +199,9 @@ jobs:
       # Tape/node test runners — do not pass Jest-style flags
       - name: Run tests
         run: pnpm test
+
+      - name: Run contract tests
+        run: node --import ./scripts/test-env.mjs --loader ts-node/esm --test --test-concurrency=1 test/contracts/*.test.ts
 
   migration-rollback-test:
     runs-on: ubuntu-latest
