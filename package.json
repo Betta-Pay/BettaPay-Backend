@@ -18,7 +18,7 @@
     "settlement:dev": "pnpm --filter settlement-engine dev",
     "indexer:dev": "pnpm --filter indexer dev",
     "clean": "pnpm -r clean && rm -rf node_modules",
-    "test": "pnpm --filter @bettapay/validation test && pnpm --filter @bettapay/webhook-delivery test && pnpm --filter api-gateway test && node --experimental-test-coverage --import ./scripts/test-env.mjs --loader ts-node/esm --test --test-concurrency=1 test/env-template-parity.test.ts test/migration-timestamps.test.ts test/source-integrity.test.ts test/seed-idempotency.test.ts",
+    "test": "pnpm --filter './services/*' --filter './shared/*' test && node --experimental-test-coverage --import ./scripts/test-env.mjs --loader ts-node/esm --test --test-concurrency=1 test/env-template-parity.test.ts test/migration-timestamps.test.ts test/source-integrity.test.ts test/seed-idempotency.test.ts",
     "test:load": "k6 run test/load/gateway-scenarios.js",
     "test:load:settlement": "k6 run test/load/settlement-creation.js",
     "test:mutation": "pnpm -w dlx stryker run",
