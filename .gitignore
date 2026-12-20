@@ -60,3 +60,5 @@ pgsql/
 build-output.txt
 *.tsbuildinfo
 fix.md
+*.js.map
+*.d.ts.map
