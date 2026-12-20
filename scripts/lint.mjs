@@ -9,7 +9,9 @@ import path from 'node:path';
  * code quality invariants, and syntax conventions. Exits non-zero (1) on violations.
  */
 
-const targetDir = process.argv[2] ? path.resolve(process.argv[2]) : process.cwd();
+const strictTs = process.argv.includes('--strict-ts');
+const positionalArgs = process.argv.slice(2).filter((a) => !a.startsWith('--'));
+const targetDir = positionalArgs[0] ? path.resolve(positionalArgs[0]) : process.cwd();
 
 function collectFiles(dir) {
   let files = [];
@@ -74,7 +76,31 @@ for (const file of files) {
       console.error(`[LINT] ${relPath}:${lineNum}: 'var' is forbidden, use 'const' or 'let'`);
       violations++;
     }
+
+    // Check: Explicit 'any' type annotation (TypeScript-aware, #1150)
+    if (strictTs && file.endsWith('.ts') && /:\s*any\b|\bas\s+any\b/.test(line)) {
+      console.error(`[LINT] ${relPath}:${lineNum}: Explicit 'any' is forbidden (no-explicit-any)`);
+      violations++;
+    }
   });
+
+  // Check: Unused named imports in TypeScript files (#1150)
+  if (strictTs && file.endsWith('.ts')) {
+    const importRegex = /^\s*import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"][^'"]+['"];?/gm;
+    let match;
+    while ((match = importRegex.exec(content)) !== null) {
+      const rest = content.slice(0, match.index) + content.slice(match.index + match[0].length);
+      for (const spec of match[1].split(',')) {
+        const cleaned = spec.trim().replace(/^type\s+/, '');
+        if (!cleaned) continue;
+        const localName = cleaned.includes(' as ') ? cleaned.split(' as ')[1].trim() : cleaned;
+        if (localName && !new RegExp(`\\b${localName}\\b`).test(rest)) {
+          console.error(`[LINT] ${relPath}: Unused import '${localName}'`);
+          violations++;
+        }
+      }
+    }
+  }
 }
 
 if (violations > 0) {

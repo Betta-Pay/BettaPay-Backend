@@ -13,30 +13,40 @@ const BASE = 'http://indexer:3003';
 
 // ── Expected response contracts ─────────────────────────────────────────────
 
-const VALID_LEDGER_RESPONSE = {
-  ledger: 50000000,
-  closedAt: new Date().toISOString(),
-  transactionCount: 42,
+const VALID_EVENTS_RESPONSE = {
+  data: [
+    {
+      id: 'evt_abc123',
+      contractId: 'C123',
+      topics: ['PaymentCompleted'],
+      type: 'PaymentCompleted',
+      rawValue: 'AAAA',
+      ledger: 50000000,
+      indexedAt: new Date().toISOString(),
+    },
+  ],
+  pagination: { page: 1, limit: 50, total: 1 },
 };
 
 function jsonResponse(body: unknown, ok = true, status = 200): Response {
   return { ok, status, json: async () => body } as unknown as Response;
 }
 
-// ── Contract: successful ledger query ───────────────────────────────────────
+// ── Contract: successful payment-event query ────────────────────────────────
 
-test('contract: indexer-client parses valid ledger response', async (t) => {
+test('contract: indexer-client parses valid payment-event response', async (t) => {
   const client = createIndexerClient({
     baseUrl: BASE,
     serviceToken: 'test-secret',
-    fetchImpl: async () => jsonResponse(VALID_LEDGER_RESPONSE),
+    fetchImpl: async () => jsonResponse(VALID_EVENTS_RESPONSE),
   });
 
-  const ledger = await client.getLatestLedger();
+  const events = await client.getPaymentEvents('merchant_001');
 
-  t.ok(ledger, 'returns a ledger object');
-  t.equal(ledger?.ledger, 50000000, 'ledger number matches');
-  t.ok(ledger?.closedAt, 'closedAt is present');
+  t.ok(Array.isArray(events), 'returns an event array');
+  t.equal(events?.length, 1, 'returns the matching payment event');
+  t.equal(events?.[0]?.id, 'evt_abc123', 'event id matches');
+  t.equal(events?.[0]?.type, 'PaymentCompleted', 'event type matches');
   t.end();
 });
 
@@ -49,8 +59,8 @@ test('contract: indexer-client returns null on 503', async (t) => {
     fetchImpl: async () => jsonResponse({ error: 'Service Unavailable' }, false, 503),
   });
 
-  const ledger = await client.getLatestLedger();
-  t.equal(ledger, null, 'returns null on 503');
+  const events = await client.getPaymentEvents('merchant_001');
+  t.equal(events, null, 'returns null on 503');
   t.end();
 });
 
@@ -61,8 +71,8 @@ test('contract: indexer-client returns null on network timeout', async (t) => {
     fetchImpl: async () => { throw new Error('ETIMEDOUT'); },
   });
 
-  const ledger = await client.getLatestLedger();
-  t.equal(ledger, null, 'returns null on timeout');
+  const events = await client.getPaymentEvents('merchant_001');
+  t.equal(events, null, 'returns null on timeout');
   t.end();
 });
 
@@ -75,11 +85,11 @@ test('contract: indexer-client forwards tracing headers', async (t) => {
     serviceToken: 'test-secret',
     fetchImpl: async (_url, init) => {
       sentHeaders = (init?.headers ?? {}) as Record<string, string>;
-      return jsonResponse(VALID_LEDGER_RESPONSE);
+      return jsonResponse(VALID_EVENTS_RESPONSE);
     },
   });
 
-  await client.getLatestLedger({
+  await client.getPaymentEvents('merchant_001', {
     'x-request-id': 'req-abc',
     'x-trace-id': 'trace-def',
   });
