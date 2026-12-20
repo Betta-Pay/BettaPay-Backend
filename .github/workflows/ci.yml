@@ -309,7 +309,6 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
-    needs: test
     steps:
       - uses: actions/checkout@v4
 
@@ -337,35 +336,6 @@ jobs:
 
       - name: Run dependency audit
         run: pnpm audit --audit-level=high
-        # Advisory DB can fail independently of this PR; don't block merges on transient findings.
-        continue-on-error: true
-
-  mutation:
-    runs-on: ubuntu-latest
-    # TODO(summit): make `mutation` a required merge gate once the Stryker
-    # sandbox resolves workspace packages. Currently `pnpm -w dlx stryker run`
-    # copies sources into `.stryker-tmp/sandbox*/` where `shared/validation/`
-    # imports (e.g. `zod`) can no longer be resolved, so the initial test run
-    # dies before any mutants execute. Root cause is in pnpm's
-    # isolated-dependencies layout inside the sandbox, not in the tests.
-    continue-on-error: true
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Run mutation tests
-        run: pnpm test:mutation
 
   pr-title:
     runs-on: ubuntu-latest

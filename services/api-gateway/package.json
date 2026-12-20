@@ -29,7 +29,7 @@
     "ioredis": "^5.11.1",
     "pg": "^8.22.0",
     "prom-client": "^15.1.0",
-    "zod": "^3.22.4"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^20.10.0",

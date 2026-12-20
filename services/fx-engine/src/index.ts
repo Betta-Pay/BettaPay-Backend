@@ -1520,7 +1520,7 @@ fastify.post<{ Body: unknown }>(
             createErrorResponse(
               ErrorCodes.VALIDATION_ERROR,
               "Invalid override body",
-              err.errors,
+              err.issues,
             ),
           );
       }
@@ -1604,7 +1604,7 @@ fastify.get(
       if (err instanceof z.ZodError) {
         // #912 — an amount problem is reported as INVALID_AMOUNT (with the
         // field path in details) rather than the generic query code.
-        const amountInvalid = err.errors.some(
+        const amountInvalid = err.issues.some(
           (issue) => issue.path[0] === "amount",
         );
         return reply
@@ -1613,7 +1613,7 @@ fastify.get(
             createErrorResponse(
               amountInvalid ? ErrorCodes.INVALID_AMOUNT : ErrorCodes.INVALID_QUERY,
               amountInvalid ? "Invalid amount" : "Invalid query parameters",
-              err.errors,
+              err.issues,
             ),
           );
       }
@@ -1791,7 +1791,7 @@ fastify.get(
             createErrorResponse(
               ErrorCodes.INVALID_QUERY,
               "Invalid query parameters",
-              err.errors,
+              err.issues,
             ),
           );
       }
@@ -1951,7 +1951,7 @@ fastify.post<{ Body: VerifyQuoteRouteBody }>(
             createErrorResponse(
               ErrorCodes.INVALID_QUERY,
               "Invalid request body",
-              err.errors,
+              err.issues,
             ),
           );
       }

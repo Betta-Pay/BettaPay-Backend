@@ -133,7 +133,7 @@ export function registerErrorHandler(fastify: FastifyInstance, customLogger?: Fa
     const reqId = request.id;
 
     if (error instanceof z.ZodError) {
-      const response = createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Invalid request data', redactPiiFromDetails(error.errors), reqId);
+      const response = createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'Invalid request data', redactPiiFromDetails(error.issues), reqId);
       return reply.code(400).send(response);
     }
 

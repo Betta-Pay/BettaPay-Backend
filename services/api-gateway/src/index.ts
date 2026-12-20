@@ -2166,16 +2166,9 @@ fastify.post<{ Body: z.infer<typeof WalletVerifyBody> }>('/api/auth/wallet/verif
 });
 
 fastify.get('/api/admin/auth/ip-score', {
-  preValidation: env.ADMIN_API_KEY
-    ? [fastify.adminAuth]
-    : [fastify.authenticate],
+  // All administrative and merchant moderation routes use serviceAuth.
+  preValidation: [fastify.serviceAuth],
 }, async (request, reply) => {
-  if (!env.ADMIN_API_KEY) {
-    const payload = request.user as MerchantJwtPayload;
-    if (payload.merchantId !== env.ADMIN_ADDRESS) {
-      return reply.code(403).send(createErrorResponse(ErrorCodes.FORBIDDEN, 'Forbidden'));
-    }
-  }
 
   const { ip } = AuthIpScoreQuery.parse(request.query ?? {});
   return { ip, score: await getAuthIpScore(ip) };
@@ -3278,7 +3271,7 @@ fastify.get('/api/admin/auth/ip-score', {
         d = CreatePaymentBody.parse(request.body);
       } catch (err) {
         if (err instanceof z.ZodError) {
-          const isPrecisionError = err.errors.some(
+          const isPrecisionError = err.issues.some(
             (issue) => issue.message === AMOUNT_PRECISION_ERROR,
           );
           return reply
@@ -3289,7 +3282,7 @@ fastify.get('/api/admin/auth/ip-score', {
                 isPrecisionError
                   ? "Amount has too many decimal places for the selected asset"
                   : "Invalid payment request",
-                err.errors,
+                err.issues,
               ),
             );
         }

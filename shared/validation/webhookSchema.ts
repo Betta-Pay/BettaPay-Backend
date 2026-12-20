@@ -339,8 +339,9 @@ export type WebhookUrl = z.infer<typeof WebhookUrlSchema>;
  * backwards compatibility when payload shapes change in the future.
  */
 export const WebhookPayloadSchema = z.object({
-  version: z.string().min(1, 'version is required').describe('Event payload version, e.g. "1.0"'),
-  event: z.record(z.unknown()).describe('The indexed event data'),
+  version: z.string({ error: (issue) => issue.input === undefined ? 'version is required' : undefined })
+    .min(1, 'version is required').describe('Event payload version, e.g. "1.0"'),
+  event: z.record(z.string(), z.unknown()).describe('The indexed event data'),
 });
 
 // ─── Custom webhook headers (#569) ─────────────────────────────────────────

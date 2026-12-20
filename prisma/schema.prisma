@@ -82,6 +82,7 @@ model Payment {
   @@index([merchantId, createdAt(sort: Desc)])
   @@index([merchantId, status, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
+  @@unique([merchantId, idempotencyKey])
   // #622 — supports the idempotency-key cleanup job's scan for expired keys.
   @@index([idempotencyKeyExpiresAt])
 }

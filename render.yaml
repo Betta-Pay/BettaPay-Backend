@@ -11,6 +11,7 @@ services:
   - type: web
     name: api-gateway
     env: node
+    autoDeployTrigger: "off"
     plan: starter # Upgrade path: starter → standard → pro (see docs/deploy-production.md)
     # HA + autoscaling (Pro workspace required for autoscaling).
     # minInstances: 2 keeps at least two replicas for high availability.
@@ -85,6 +86,7 @@ services:
   - type: pserv
     name: fx-engine
     env: node
+    autoDeployTrigger: "off"
     plan: starter # Upgrade path: starter → standard → pro
     # HA recommendation: 2 instances. Use 1 on starter to save cost if acceptable.
     # If Pro autoscaling is unavailable, keep numInstances and remove `scaling`.
@@ -123,6 +125,7 @@ services:
   - type: pserv
     name: settlement-engine
     env: node
+    autoDeployTrigger: "off"
     plan: starter # Upgrade path: starter → standard → pro
     numInstances: 2
     scaling:
@@ -168,6 +171,7 @@ services:
   - type: pserv
     name: indexer
     env: node
+    autoDeployTrigger: "off"
     plan: starter # Upgrade path: starter → standard → pro
     # Prefer a single indexer replica unless you have leader-election / shard logic.
     # Documented HA path: raise to numInstances: 2 only after coordinating cursors.

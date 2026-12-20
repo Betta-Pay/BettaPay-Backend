@@ -9,7 +9,11 @@ The workflow in `.github/workflows/deploy.yml` deploys to the production Render 
 Required repository secrets:
 
 - `RENDER_API_KEY` — API token used to call the Render Deploy API.
-- `RENDER_SERVICE_ID` — the Render service ID that receives the production deploy.
+- `RENDER_SERVICE_ID` — API gateway Render service ID.
+- `RENDER_FX_ENGINE_SERVICE_ID`, `RENDER_SETTLEMENT_ENGINE_SERVICE_ID`, and `RENDER_INDEXER_SERVICE_ID` — Render service IDs for the three private services.
+- Set the production environment variable `RENDER_GATEWAY_URL` to the public HTTPS gateway base URL.
+
+Sync the Render Blueprint to apply the gateway's Prisma pre-deploy command and disable direct auto-deploys on all four services. Turn off Blueprint Auto Sync in Render if Blueprint changes must also wait for the GitHub checks.
 
 Required environment protections:
 

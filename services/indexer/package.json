@@ -24,12 +24,12 @@
     "@prisma/client": "*",
     "@stellar/stellar-sdk": "^16.0.1",
     "bullmq": "*",
-    "fastify": "*",
+    "fastify": "^5.12.2",
     "@fastify/helmet": "*",
     "ioredis": "*",
     "pg": "^8.22.0",
     "prom-client": "^15.1.0",
-    "zod": "^3.22.4"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^20.10.0",

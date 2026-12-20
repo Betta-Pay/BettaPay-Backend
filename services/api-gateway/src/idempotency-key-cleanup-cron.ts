@@ -1,7 +1,7 @@
 /**
  * idempotency-key-cleanup-cron.ts (issue #622)
  *
- * Payment.idempotencyKey and Settlement.idempotencyKey are @unique so a
+ * Payment.(merchantId, idempotencyKey) and Settlement.idempotencyKey are unique so a
  * stale row's key value permanently blocks a client from reusing that same
  * key once its 24h idempotencyKeyExpiresAt window has passed — the DB
  * uniqueness constraint doesn't know the key expired, only the application's

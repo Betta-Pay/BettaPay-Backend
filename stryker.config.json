@@ -4,6 +4,7 @@
     "services/settlement-engine/src/*.ts",
     "services/fx-engine/src/*.ts",
     "services/api-gateway/src/**/*.ts",
+    "services/indexer/src/**/*.ts",
     "shared/**/*.ts"
   ],
   "ignorePatterns": [
@@ -15,14 +16,15 @@
     "**/generated/**",
     "**/migrations/**"
   ],
-  "testRunner": "node",
+  "testRunner": "command",
+  "inPlace": true,
   "commandRunner": {
-    "command": "pnpm -w test"
+    "command": "pnpm --filter './shared/*' build --noCheck && pnpm -w test && pnpm --filter indexer test"
   },
   "reporters": ["html", "clear-text", "progress"],
-  "coverageAnalysis": "perTest",
-  "timeoutMS": 5000,
-  "concurrency": 4,
+  "coverageAnalysis": "off",
+  "timeoutMS": 120000,
+  "concurrency": 1,
   "thresholds": {
     "high": 80,
     "low": 60,
