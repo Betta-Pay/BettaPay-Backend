@@ -1,0 +1,223 @@
+# BettaPay Backend — Render Blueprint
+#
+# Production checklist: docs/deploy-production.md
+#
+# Before first deploy, set every `sync: false` env var in the Render Dashboard
+# (ALLOWED_ORIGINS, INTER_SERVICE_SECRET, contract IDs, admin keys).
+# Use the SAME INTER_SERVICE_SECRET value on all four services.
+
+services:
+  # ── API Gateway (Public Web Service) ──────────────────────────────────────────
+  - type: web
+    name: api-gateway
+    env: node
+    autoDeployTrigger: "off"
+    plan: starter # Upgrade path: starter → standard → pro (see docs/deploy-production.md)
+    # HA + autoscaling (Pro workspace required for autoscaling).
+    # minInstances: 2 keeps at least two replicas for high availability.
+    # If your workspace does not support autoscaling, remove `scaling` and set
+    # `numInstances: 2` instead (manual HA).
+    scaling:
+      minInstances: 2
+      maxInstances: 5
+      targetCPUPercent: 60
+      targetMemoryPercent: 60
+    healthCheckPath: /api/health
+    buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    # #1263: runs once per deploy, before this service's new instance starts.
+    # Prisma's own advisory lock makes `migrate deploy` safe to also list on
+    # other services if a future blueprint change needs that; one service
+    # owning it keeps a normal deploy's migration log in one place.
+    preDeployCommand: pnpm exec prisma migrate deploy
+    startCommand: pnpm --filter api-gateway start
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+      # REQUIRED at deploy time — set an explicit HTTPS frontend origin (comma-separated).
+      # Do NOT use "*": wildcard CORS is invalid with credentials:true and is rejected
+      # by production env validation (shared/validation/cors.ts).
+      # Example: https://betta-pay-frontend.vercel.app
+      # Example (multi): https://app.example.com,https://www.example.com
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bettapay-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: bettapay-redis
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      # Shared manually across all services — do NOT use generateValue here.
+      # First-time Blueprint sync can fail if the gateway generates the secret
+      # while private services try to read it via fromService.
+      # Generate a 32+ char secret once and paste the same value on every service.
+      - key: INTER_SERVICE_SECRET
+        sync: false
+      - key: FX_ENGINE_URL
+        value: http://fx-engine:3002
+      - key: SETTLEMENT_ENGINE_URL
+        value: http://settlement-engine:3001
+      - key: INDEXER_URL
+        value: http://indexer:3003
+      - key: STELLAR_RPC_URL
+        value: https://soroban-testnet.stellar.org
+      - key: STELLAR_NETWORK_PASSPHRASE
+        value: "Test SDF Network ; September 2015"
+      - key: SETTLEMENT_CONTRACT_ID
+        sync: false
+      - key: GOVERNANCE_CONTRACT_ID
+        sync: false
+      - key: ADMIN_ADDRESS
+        sync: false
+      - key: ADMIN_SECRET
+        sync: false
+
+  # ── FX Engine (Private Service) ───────────────────────────────────────────────
+  # Private services are not publicly reachable; they are still reachable by other
+  # services (and Render project members) on the internal network.
+  - type: pserv
+    name: fx-engine
+    env: node
+    autoDeployTrigger: "off"
+    plan: starter # Upgrade path: starter → standard → pro
+    # HA recommendation: 2 instances. Use 1 on starter to save cost if acceptable.
+    # If Pro autoscaling is unavailable, keep numInstances and remove `scaling`.
+    numInstances: 2
+    scaling:
+      minInstances: 2
+      maxInstances: 4
+      targetCPUPercent: 70
+      targetMemoryPercent: 70
+    # Included for readiness probes. Render documents healthCheckPath as web-only;
+    # private services still expose GET /api/health for internal monitoring.
+    healthCheckPath: /api/health
+    buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    startCommand: pnpm --filter fx-engine start
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3002
+      # Must match api-gateway / settlement-engine / indexer exactly.
+      - key: INTER_SERVICE_SECRET
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bettapay-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: bettapay-redis
+          property: connectionString
+
+  # ── Settlement Engine (Private Service) ───────────────────────────────────────
+  - type: pserv
+    name: settlement-engine
+    env: node
+    autoDeployTrigger: "off"
+    plan: starter # Upgrade path: starter → standard → pro
+    numInstances: 2
+    scaling:
+      minInstances: 2
+      maxInstances: 4
+      targetCPUPercent: 70
+      targetMemoryPercent: 70
+    healthCheckPath: /api/health
+    buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    startCommand: pnpm --filter settlement-engine start
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3001
+      - key: INTER_SERVICE_SECRET
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bettapay-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: bettapay-redis
+          property: connectionString
+      - key: STELLAR_RPC_URL
+        value: https://soroban-testnet.stellar.org
+      - key: STELLAR_NETWORK_PASSPHRASE
+        value: "Test SDF Network ; September 2015"
+      - key: SETTLEMENT_CONTRACT_ID
+        sync: false
+      - key: GOVERNANCE_CONTRACT_ID
+        sync: false
+      - key: ADMIN_ADDRESS
+        sync: false
+      - key: ADMIN_SECRET
+        sync: false
+
+  # ── Indexer (Private Service) ─────────────────────────────────────────────────
+  - type: pserv
+    name: indexer
+    env: node
+    autoDeployTrigger: "off"
+    plan: starter # Upgrade path: starter → standard → pro
+    # Prefer a single indexer replica unless you have leader-election / shard logic.
+    # Documented HA path: raise to numInstances: 2 only after coordinating cursors.
+    numInstances: 1
+    # Optional autoscaling — leave commented until multi-instance indexing is safe.
+    # scaling:
+    #   minInstances: 1
+    #   maxInstances: 2
+    #   targetCPUPercent: 70
+    #   targetMemoryPercent: 70
+    healthCheckPath: /api/health
+    buildCommand: pnpm install --prod=false && pnpm exec prisma generate && pnpm build
+    startCommand: pnpm --filter indexer start
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3003
+      - key: INTER_SERVICE_SECRET
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bettapay-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: bettapay-redis
+          property: connectionString
+      - key: STELLAR_RPC_URL
+        value: https://soroban-testnet.stellar.org
+      - key: STELLAR_NETWORK_PASSPHRASE
+        value: "Test SDF Network ; September 2015"
+      - key: SETTLEMENT_CONTRACT_ID
+        sync: false
+      - key: GOVERNANCE_CONTRACT_ID
+        sync: false
+
+databases:
+  - name: bettapay-db
+    databaseName: bettapay
+    user: bettapay_user
+    plan: free # Production upgrade path: free → basic → pro / pro-plus
+
+  - type: redis
+    name: bettapay-redis
+    plan: free # Production upgrade path: free → starter → standard / pro

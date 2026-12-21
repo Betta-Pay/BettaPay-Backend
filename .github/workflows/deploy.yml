@@ -1,0 +1,118 @@
+name: Production Deploy
+
+on:
+  workflow_run:
+    workflows: [CI, Supply Chain Security]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Render production
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: production
+    steps:
+      - name: Verify both workflows passed for the current main commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main_sha" != "$COMMIT_SHA" ]]; then
+            exit 0
+          fi
+
+          for workflow in ci.yml security.yml; do
+            result=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f branch=main -f event=push -f head_sha="$COMMIT_SHA" -F per_page=1 \
+              --jq '.workflow_runs[0].conclusion // ""')
+            if [[ "$result" != success ]]; then
+              exit 0
+            fi
+          done
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+      - name: Deploy the verified commit and check service health
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          RENDER_FX_ENGINE_SERVICE_ID: ${{ secrets.RENDER_FX_ENGINE_SERVICE_ID }}
+          RENDER_SETTLEMENT_ENGINE_SERVICE_ID: ${{ secrets.RENDER_SETTLEMENT_ENGINE_SERVICE_ID }}
+          RENDER_INDEXER_SERVICE_ID: ${{ secrets.RENDER_INDEXER_SERVICE_ID }}
+          RENDER_GATEWAY_URL: ${{ vars.RENDER_GATEWAY_URL }}
+        run: |
+          : "${RENDER_API_KEY:?}" "${RENDER_SERVICE_ID:?}" "${RENDER_FX_ENGINE_SERVICE_ID:?}" \
+            "${RENDER_SETTLEMENT_ENGINE_SERVICE_ID:?}" "${RENDER_INDEXER_SERVICE_ID:?}" "${RENDER_GATEWAY_URL:?}"
+
+          render_api() {
+            curl --fail --silent --show-error --max-time 20 \
+              -H "Authorization: Bearer $RENDER_API_KEY" "$@"
+          }
+
+          deploy_and_wait() {
+            local service_id=$1 endpoint deploy_id status
+            endpoint="https://api.render.com/v1/services/$service_id/deploys"
+            # Both workflow completions can queue this job. Reuse a live deploy of this SHA.
+            if render_api "$endpoint?limit=1" > "$RUNNER_TEMP/render-$service_id.json"; then
+              if jq -e --arg sha "$COMMIT_SHA"                 '.[0].deploy | .status == "live" and .commit.id == $sha'                 "$RUNNER_TEMP/render-$service_id.json" >/dev/null; then
+                return 0
+              fi
+            else
+              return 1
+            fi
+            deploy_id=$(render_api -X POST "$endpoint" -H 'Content-Type: application/json' \
+              --data "$(jq -nc --arg sha "$COMMIT_SHA" '{commitId: $sha}')" | jq -er '.id')
+
+            for ((attempt=0; attempt<90; attempt++)); do
+              status=$(render_api "$endpoint/$deploy_id" | jq -er '.status')
+              case "$status" in
+                live) return 0 ;;
+                created|queued|build_in_progress|pre_deploy_in_progress|update_in_progress) sleep 10 ;;
+                *) echo "::error::Render deployment ended with status $status"; return 1 ;;
+              esac
+            done
+            echo "::error::Timed out waiting for Render deploy $deploy_id"
+            return 1
+          }
+
+          # The gateway pre-deploy command applies migrations before the other services roll out.
+          deploy_and_wait "$RENDER_SERVICE_ID"
+
+          pids=()
+          for service_id in "$RENDER_FX_ENGINE_SERVICE_ID" "$RENDER_SETTLEMENT_ENGINE_SERVICE_ID" "$RENDER_INDEXER_SERVICE_ID"; do
+            (set -e; deploy_and_wait "$service_id") &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          [[ "$failed" == 0 ]]
+
+          for ((attempt=0; attempt<30; attempt++)); do
+            if curl --fail --silent --show-error --max-time 15 "${RENDER_GATEWAY_URL%/}/api/health/all" |
+              jq -e '.status == "healthy" and
+                ([.services["api-gateway"], .services["fx-engine"],
+                  .services["settlement-engine"], .services.indexer] | all(.status == "healthy"))' >/dev/null; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo '::error::The gateway did not report all four services healthy'
+          exit 1

@@ -7,6 +7,10 @@ build/
 *.js.map
 *.d.ts.map
 
+# Shared package dist directories
+shared/*/dist/
+services/*/dist/
+
 # Environment — never commit secrets
 .env
 .env.local
@@ -46,3 +50,15 @@ coverage/
 Thumbs.db
 
 /generated/prisma
+
+# PostgreSQL local development databases & temp files
+pgdata/
+pgsql/
+*.zip
+
+# local artifacts
+build-output.txt
+*.tsbuildinfo
+fix.md
+*.js.map
+*.d.ts.map

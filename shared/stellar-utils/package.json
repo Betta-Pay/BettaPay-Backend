@@ -11,6 +11,11 @@
   },
   "scripts": {
     "build": "tsc",
-    "type-check": "tsc --noEmit"
+    "type-check": "tsc --noEmit",
+    "test": "cross-env TS_NODE_TRANSPILE_ONLY=true node --loader ts-node/esm --test --test-concurrency=1 '**/*.test.ts'",
+    "lint": "node ../../scripts/lint.mjs"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "^16.0.1"
   }
 }

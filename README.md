@@ -1,4 +1,4 @@
-# <img src="./docs_logo.png" width="30" /> BettaPay Backend
+# BettaPay Backend
 
 Node.js backend services for the BettaPay Stellar payment infrastructure.
 
@@ -22,11 +22,15 @@ BettaPay-Backend/
 │       └── src/index.ts
 │
 └── shared/
-    ├── types/                    # Shared TypeScript types (collapsed from packages/shared-types)
+    ├── types/                    # Shared TypeScript types
     │   └── index.ts
     ├── validation/               # Zod schemas + env validation
     │   └── index.ts
-    └── stellar-utils/            # Stellar address / stroop utilities
+    ├── stellar-utils/            # Stellar address / stroop utilities
+    │   └── index.ts
+    ├── webhook-delivery/         # Outbound webhook signing + delivery
+    │   └── index.ts
+    └── worker-shutdown/          # Graceful shutdown helper for workers
         └── index.ts
 ```
 
@@ -34,7 +38,7 @@ BettaPay-Backend/
 
 ```bash
 # 1. Install deps
-pnpm install        # or: npm install
+pnpm install
 
 # 2. Set env
 cp .env.example .env
@@ -63,13 +67,24 @@ pnpm indexer:dev
 
 | Method | Path                     | Description              |
 |--------|--------------------------|--------------------------|
-| GET    | /api/health              | Liveness probe           |
+| GET    | /api/health              | Dependency and upstream health probe |
+| GET    | /api/health/all          | Aggregated health across all services |
 | POST   | /api/merchants           | Register merchant        |
 | GET    | /api/merchants/:id       | Fetch merchant           |
 | POST   | /api/payments            | Initiate payment session |
 | GET    | /api/payments/:id        | Get payment status       |
 | POST   | /api/settlements         | Trigger settlement       |
 | GET    | /api/deployments         | Testnet contract info    |
+
+### Listing payments (`GET /api/payments`)
+
+- `limit` defaults to **50** and is capped at **100**. Values above 100 or
+  non-numeric values are rejected with `400 VALIDATION_ERROR`; the default is
+  unchanged for callers that omit it.
+- `includeDeleted` defaults to `false`, so payments belonging to soft-deleted
+  merchants are excluded. Only service-auth (admin) callers may pass
+  `includeDeleted=true`; a merchant JWT caller receives
+  `403 FORBIDDEN`. The parameter accepts only `true` or `false`.
 
 ## Contract Integration
 
@@ -90,3 +105,21 @@ import { validateEnv } from '../../shared/validation/index.js';
 ```
 
 No workspace aliases. Each service is independently workable.
+
+## Database Migrations
+
+Prisma is used for ORM and schema migrations.
+
+To apply migrations to a new or existing database:
+```bash
+npx prisma migrate deploy
+```
+
+To create a new migration during development:
+```bash
+npx prisma migrate dev --name <migration_name>
+```
+
+## Recent Changes
+- Ongoing improvements and fixes as part of active development.
+- See commit history and open issues for detailed change tracking.

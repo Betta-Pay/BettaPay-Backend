@@ -1,0 +1,37 @@
+name: Load Tests
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'  # Weekly Monday 3am UTC
+  workflow_dispatch:
+
+jobs:
+  load-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D68
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      - name: Validate staging configuration
+        env:
+          GATEWAY_URL: ${{ secrets.STAGING_GATEWAY_URL }}
+          JWT_TOKEN: ${{ secrets.STAGING_JWT_TOKEN }}
+          MERCHANT_ID: ${{ secrets.STAGING_MERCHANT_ID }}
+        run: |
+          test -n "$GATEWAY_URL" || { echo "STAGING_GATEWAY_URL is required"; exit 1; }
+          test -n "$JWT_TOKEN" || { echo "STAGING_JWT_TOKEN is required"; exit 1; }
+          test -n "$MERCHANT_ID" || { echo "STAGING_MERCHANT_ID is required"; exit 1; }
+
+      - name: Run load tests
+        run: k6 run test/load/gateway-scenarios.js
+        env:
+          GATEWAY_URL: ${{ secrets.STAGING_GATEWAY_URL }}
+          JWT_TOKEN: ${{ secrets.STAGING_JWT_TOKEN }}
+          MERCHANT_ID: ${{ secrets.STAGING_MERCHANT_ID }}

@@ -8,14 +8,27 @@
     "build": "tsc --project tsconfig.json",
     "start": "node dist/index.js",
     "type-check": "tsc --noEmit",
-    "clean": "rm -rf dist"
+    "test": "cross-env TS_NODE_TRANSPILE_ONLY=true node --loader ts-node/esm --test --test-concurrency=1 'src/**/*.test.ts'",
+    "clean": "rm -rf dist",
+    "lint": "node ../../scripts/lint.mjs"
   },
   "dependencies": {
-    "zod": "^3.22.4",
-    "@bettapay/validation": "workspace:*"
+    "@fastify/cors": "^11.2.0",
+    "@fastify/rate-limit": "^11.1.0",
+    "@bettapay/validation": "workspace:*",
+    "@bettapay/worker-shutdown": "workspace:*",
+    "bullmq": "^5.79.1",
+    "fastify": "^5.12.2",
+    "ioredis": "^5.11.1",
+    "prom-client": "^15.1.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^20.10.0",
+    "@types/tape": "^5.6.4",
+    "cross-env": "^7.0.3",
+    "tape": "^5.9.0",
+    "ts-node": "^10.9.2",
     "typescript": "^5.3.3"
   }
 }

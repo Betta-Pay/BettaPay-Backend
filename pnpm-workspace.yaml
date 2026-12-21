@@ -1,3 +1,23 @@
 packages:
   - 'services/*'
   - 'shared/*'
+
+# Patched transitive ranges required by the high-severity audit gate.
+overrides:
+  axios: ^1.20.0
+  'brace-expansion@1': ^1.1.20
+  'cross-spawn@7': ^7.1.1
+  deepmerge-ts: ^8.0.0
+  'effect@3': ^3.22.1
+  'fast-jwt@6': ^6.3.1
+  'fast-uri@3': ^3.1.7
+  'fast-uri@4': ^4.1.4
+  'find-my-way@9': ^9.7.0
+  'follow-redirects@1': ^1.16.2
+  'mysql2@3': ^3.22.0
+  'smol-toml@1': ^1.7.1
+
+allowBuilds:
+  '@prisma/engines': true
+  msgpackr-extract: true
+  prisma: true

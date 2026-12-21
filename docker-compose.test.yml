@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: bettapay-postgres-test
+    environment:
+      POSTGRES_DB: bettapay_test
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d bettapay_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: bettapay-redis-test
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  fx-engine:
+    extends:
+      file: docker-compose.yml
+      service: fx-engine
+    container_name: bettapay-fx-engine-test
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/bettapay_test?schema=public
+
+  settlement-engine:
+    extends:
+      file: docker-compose.yml
+      service: settlement-engine
+    container_name: bettapay-settlement-engine-test
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/bettapay_test?schema=public
+
+  indexer:
+    extends:
+      file: docker-compose.yml
+      service: indexer
+    container_name: bettapay-indexer-test
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/bettapay_test?schema=public
+
+  api-gateway:
+    extends:
+      file: docker-compose.yml
+      service: api-gateway
+    container_name: bettapay-api-gateway-test
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/bettapay_test?schema=public

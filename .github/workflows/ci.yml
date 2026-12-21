@@ -1,0 +1,383 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master, develop ]
+  pull_request:
+    types: [ opened, synchronize, reopened, ready_for_review ]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lockfile-integrity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Ensure lockfile is in sync with workspace manifests
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          echo "Lockfile matches workspace manifests. Commit the pnpm-lock.yaml change if package manifests were edited."
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # pnpm must be on PATH before the store path is resolved and before install
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check source integrity and conflict artifacts
+        run: node scripts/check-source-integrity.mjs
+
+      - name: Run lint
+        run: pnpm lint
+
+  type-check:
+    runs-on: ubuntu-latest
+    needs: lint
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bettapay_typecheck
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bettapay_typecheck
+      SHADOW_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bettapay_typecheck_shadow
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm exec prisma generate
+
+      - name: Validate Prisma schema
+        run: pnpm exec prisma validate
+
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Create shadow database
+        run: psql "$DATABASE_URL" -c "CREATE DATABASE bettapay_typecheck_shadow;"
+
+      - name: Check migration consistency
+        run: pnpm exec prisma migrate diff --from-migrations prisma/migrations --to-schema prisma/schema.prisma --exit-code
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Run type checking
+        run: pnpm type-check
+
+  test:
+    runs-on: ubuntu-latest
+    needs: type-check
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bettapay_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bettapay_test?schema=public
+      REDIS_URL: redis://localhost:6379
+      ADMIN_ADDRESS: GA_TEST
+      ADMIN_SECRET: test-secret
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm exec prisma generate
+
+      - name: Apply database schema
+        run: pnpm exec prisma migrate deploy
+
+      - name: Build project
+        run: pnpm build
+
+      # Tape/node test runners — do not pass Jest-style flags
+      - name: Run tests
+        run: pnpm test
+
+      - name: Run contract tests
+        run: node --import ./scripts/test-env.mjs --loader ts-node/esm --test --test-concurrency=1 test/contracts/*.test.ts
+
+  migration-rollback-test:
+    runs-on: ubuntu-latest
+    needs: lint
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bettapay_migration_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bettapay_migration_test
+      # Only used by `prisma migrate diff` to materialize a migrations-directory
+      # state for comparison; never written to as application data.
+      SHADOW_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bettapay_migration_test_shadow
+      ADMIN_ADDRESS: GROLLBACKTESTMERCHANTADDRESSFORCIONLY00000000
+      ADMIN_SECRET: rollback-test-secret
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Create shadow database
+        run: psql "$DATABASE_URL" -c "CREATE DATABASE bettapay_migration_test_shadow;"
+
+      - name: Generate Prisma client
+        run: pnpm exec prisma generate
+
+      - name: Apply all migrations
+        run: pnpm exec prisma migrate deploy
+
+      - name: Seed test data
+        run: pnpm exec prisma db seed
+
+      - name: Determine latest migration
+        id: latest_migration
+        run: |
+          LATEST=$(node scripts/latest-migration.mjs)
+          echo "name=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "Latest migration: $LATEST"
+
+      - name: Self-check latest migration selection
+        run: node scripts/latest-migration.mjs --self-check
+
+      - name: Build a migrations directory without the latest migration
+        run: |
+          rm -rf /tmp/migrations-before-latest
+          cp -r prisma/migrations /tmp/migrations-before-latest
+          rm -rf "/tmp/migrations-before-latest/${{ steps.latest_migration.outputs.name }}"
+
+      - name: Generate rollback script for the latest migration
+        run: |
+          pnpm exec prisma migrate diff \
+            --from-migrations prisma/migrations \
+            --to-migrations /tmp/migrations-before-latest \
+            --script > /tmp/rollback.sql
+          echo "Rollback script for ${{ steps.latest_migration.outputs.name }}:"
+          cat /tmp/rollback.sql
+
+      - name: Apply rollback
+        run: |
+          pnpm exec prisma db execute --file /tmp/rollback.sql
+          # Remove the migration record so the re-apply step can run it again.
+          psql "$DATABASE_URL" -c "DELETE FROM \"_prisma_migrations\" WHERE \"migration_name\" = '${{ steps.latest_migration.outputs.name }}';"
+
+      - name: Verify rollback succeeded (schema matches pre-migration state)
+        run: |
+          pnpm exec prisma migrate diff \
+            --from-config-datasource \
+            --to-migrations /tmp/migrations-before-latest \
+            --exit-code
+
+      - name: Verify seed data survived the rollback
+        run: |
+          COUNT=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM \"Merchant\" WHERE id = '${ADMIN_ADDRESS}'")
+          if [ "$COUNT" != "1" ]; then
+            echo "::error::Seed data missing after rollback (expected 1 Merchant row, found $COUNT)"
+            exit 1
+          fi
+          echo "Seed data intact after rollback ($COUNT row found)"
+
+      - name: Re-apply the latest migration
+        run: pnpm exec prisma migrate deploy
+
+      - name: Verify final schema matches the full migration history
+        run: |
+          pnpm exec prisma migrate diff \
+            --from-config-datasource \
+            --to-migrations prisma/migrations \
+            --exit-code
+
+      - name: Verify seed data still accessible after re-apply
+        run: |
+          COUNT=$(psql "$DATABASE_URL" -tAc "SELECT count(*) FROM \"Merchant\" WHERE id = '${ADMIN_ADDRESS}'")
+          if [ "$COUNT" != "1" ]; then
+            echo "::error::Seed data missing after re-applying migration (expected 1 Merchant row, found $COUNT)"
+            exit 1
+          fi
+          echo "Seed data intact after re-apply ($COUNT row found)"
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run dependency audit
+        run: pnpm audit --audit-level=high
+
+  pr-title:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Validate PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          echo "PR title: $PR_TITLE"
+          if ! echo "$PR_TITLE" | grep -Ei '^(feat|fix|docs|refactor|test|chore|ci)(\(.+\))?[:/]\s?.+'; then
+            echo "::error::PR title must follow Conventional Commits: type(scope): description or type/description"
+            exit 1
+          fi
+
+# Branch protection guidance (documented in CONTRIBUTING.md):
+# - Require status checks: lint, type-check, test, audit, pr-title
+# - Require pull request reviews
+# - Restrict force pushes on main

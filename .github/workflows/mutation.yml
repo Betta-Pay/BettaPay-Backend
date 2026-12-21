@@ -1,0 +1,55 @@
+name: Mutation Testing
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      NODE_ENV: test
+      FIELD_ENCRYPTION_KEY: super-secret-32-character-encryption-key-for-bettapay!
+      JWT_SECRET: super-secret-development-key-please-change
+      GOOGLE_CLIENT_ID: local-dev-google-client
+      INTER_SERVICE_SECRET: test-secret-that-is-at-least-16-chars
+      SETTLEMENT_CONTRACT_ID: CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      GOVERNANCE_CONTRACT_ID: GA_TEST
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bettapay_test?schema=public
+      REDIS_URL: redis://localhost:6379
+      ADMIN_ADDRESS: GA_TEST
+      ADMIN_SECRET: test-secret
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bettapay_test
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec prisma generate
+      - run: pnpm exec prisma db push
+      - run: pnpm test:mutation
