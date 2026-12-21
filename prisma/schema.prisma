@@ -20,10 +20,17 @@ enum SettlementStatus {
   failed
 }
 
+enum KycStatus {
+  pending
+  verified
+  rejected
+}
+
 model Merchant {
   id          String       @id
   name        String
   ownerId     String
+  kycStatus   KycStatus @default(pending)
   createdAt   DateTime     @default(now())
   settings    Json?
   payments    Payment[]
@@ -39,7 +46,15 @@ model Payment {
   asset      String
   status     PaymentStatus @default(initiated)
   reference  String?
+  idempotencyKey String? @unique
   createdAt  DateTime      @default(now())
+}
+
+model SupportedAsset {
+  asset       String   @id
+  enabled     Boolean  @default(true)
+  requiresKyb Boolean  @default(false)
+  createdAt   DateTime @default(now())
 }
 
 model Settlement {

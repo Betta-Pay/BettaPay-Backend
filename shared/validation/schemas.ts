@@ -178,12 +178,27 @@ export const CreatePaymentBody = z.object({
   asset: z.string().min(1, 'asset is required'),
   payerId: z.string().optional(),
   reference: z.string().optional(),
+  idempotencyKey: z.string().min(1).max(255).optional(),
 });
 
-export const CreateSettlementBody = z.object({
+export const CreateSettlementItem = z.object({
   merchantId: z.string().min(1, 'merchantId is required'),
   amount: z.string().regex(/^\d+(\.\d+)?$/, 'amount must be a numeric string'),
   asset: z.string().min(1, 'asset is required'),
+});
+
+export const CreateSettlementBody = z.object({
+  merchantId: z.string().min(1, 'merchantId is required').optional(),
+  amount: z.string().regex(/^\d+(\.\d+)?$/, 'amount must be a numeric string').optional(),
+  asset: z.string().min(1, 'asset is required').optional(),
+  items: z.array(CreateSettlementItem.partial({ merchantId: true })).min(1).optional(),
+}).superRefine((body, ctx) => {
+  if (!body.items && (!body.merchantId || !body.amount || !body.asset)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'amount and asset are required for a single settlement' });
+  }
+  if (body.items && body.items.some(item => !item.merchantId && !body.merchantId)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'merchantId is required for settlement items' });
+  }
 });
 
 export const AuthTokenBody = z.object({
@@ -194,4 +209,5 @@ export const AuthTokenBody = z.object({
 export type CreateMerchantBody = z.infer<typeof CreateMerchantBody>;
 export type CreatePaymentBody = z.infer<typeof CreatePaymentBody>;
 export type CreateSettlementBody = z.infer<typeof CreateSettlementBody>;
+export type CreateSettlementItem = z.infer<typeof CreateSettlementItem>;
 export type AuthTokenBody = z.infer<typeof AuthTokenBody>;

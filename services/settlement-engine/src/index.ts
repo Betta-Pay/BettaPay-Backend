@@ -54,6 +54,37 @@ fastify.get('/api/settlements', async (request, reply) => {
   return { settlements, total: settlements.length };
 });
 
+fastify.post('/api/settlements/bulk', async (request, reply) => {
+  const body = request.body as { items?: unknown };
+  if (!Array.isArray(body?.items) || body.items.length === 0) {
+    return reply.code(400).send({ error: 'items must be a non-empty array' });
+  }
+  const results = [];
+  for (const item of body.items) {
+    const parsed = CreateSettlementBody.parse(item);
+    const gross = parseFloat(parsed.amount ?? '0');
+    if (gross <= 0) return reply.code(400).send({ error: 'amount must be > 0' });
+    const feeBps = await fetchMerchantFeeBps(parsed.merchantId!);
+    const fee = (gross * feeBps) / 10_000;
+    const record = {
+      id: 'set_' + crypto.randomUUID().replace(/-/g, ''),
+      merchantId: parsed.merchantId!,
+      grossAmount: gross.toFixed(2),
+      feeAmount: fee.toFixed(2),
+      netAmount: (gross - fee).toFixed(2),
+      feeBps,
+      asset: parsed.asset!,
+      status: 'completed',
+      contractRef: env.SETTLEMENT_CONTRACT_ID,
+      createdAt: new Date().toISOString(),
+    };
+    settlements.unshift(record);
+    await settlementQueue.add('process-settlement', record);
+    results.push(record);
+  }
+  return reply.code(201).send({ settlements: results });
+});
+
 fastify.post('/api/settlements', async (request, reply) => {
   try {
     const d = CreateSettlementBody.parse(request.body);
@@ -61,14 +92,14 @@ fastify.post('/api/settlements', async (request, reply) => {
     if (gross <= 0) return reply.code(400).send({ error: 'amount must be > 0' });
 
     // Fetch dynamic fee rules
-    const feeBps = await fetchMerchantFeeBps(d.merchantId);
+    const feeBps = await fetchMerchantFeeBps(d.merchantId!);
     
     const fee = (gross * feeBps) / 10_000;
     const net = gross - fee;
 
     const record = {
       id: 'set_' + crypto.randomUUID().replace(/-/g, ''),
-      merchantId: d.merchantId,
+      merchantId: d.merchantId!,
       grossAmount: gross.toFixed(2),
       feeAmount: fee.toFixed(2),
       netAmount: net.toFixed(2),
