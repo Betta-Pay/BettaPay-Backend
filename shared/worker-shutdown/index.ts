@@ -92,6 +92,10 @@ export async function closeWorkerWithTimeout(
   timeoutMs = DEFAULT_WORKER_SHUTDOWN_TIMEOUT_MS,
   drainBudgetMs = Math.max(timeoutMs * 2, 20_000),
 ): Promise<void> {
+  // Stop fetching new jobs first, otherwise a busy queue keeps the drain from
+  // ever finishing and new work is started during shutdown. `true` means do not
+  // wait here for active jobs; the drain below does that within its budget.
+  if (typeof worker.pause === 'function') await worker.pause(true);
   await drainActiveJobs(getActiveJobs, log, workerName, drainBudgetMs);
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
