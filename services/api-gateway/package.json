@@ -19,7 +19,7 @@
     "@bettapay/webhook-delivery": "workspace:*",
     "@fastify/compress": "^8.3.1",
     "@fastify/helmet": "^12.0.0",
-    "@fastify/rate-limit": "~11.0.0",
+    "@fastify/rate-limit": "^11.1.0",
     "@fastify/swagger": "^9.9.0",
     "@prisma/adapter-pg": "^7.8.0",
     "@prisma/client": "^7.8.0",
