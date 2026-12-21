@@ -191,3 +191,18 @@ test('closeWorkerWithTimeout: still accepts a legacy single-job getter', async (
   await closeWorkerWithTimeout(stuck as unknown as Worker, 'legacy', log, () => ({ id: 'x', data: {} }), 20, 10);
   assert.deepEqual(log.warns.at(-1)?.obj.jobIds, ['x']);
 });
+
+test('closeWorkerWithTimeout: pauses the worker before draining, then closes it', async () => {
+  const calls: string[] = [];
+  const worker = createMockWorker(async () => { calls.push('close'); });
+  const tracked = trackActiveJob(worker as unknown as Worker);
+  const withPause = Object.assign(worker, {
+    pause: async (doNotWaitActive?: boolean) => { calls.push(`pause:${doNotWaitActive}`); },
+  });
+  worker.emit('active', job('a'));
+  setTimeout(() => { calls.push('completed'); worker.emit('completed', job('a')); }, 20);
+
+  await closeWorkerWithTimeout(withPause as unknown as Worker, 'w', createLogSpy(), tracked, 1_000, 1_000);
+
+  assert.deepEqual(calls, ['pause:true', 'completed', 'close']);
+});
