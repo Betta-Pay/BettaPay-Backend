@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@fastify/cors": "^11.2.0",
-    "@fastify/rate-limit": "^10.0.0",
+    "@fastify/rate-limit": "^11.1.0",
     "@bettapay/validation": "workspace:*",
     "@bettapay/worker-shutdown": "workspace:*",
     "bullmq": "^5.79.1",
