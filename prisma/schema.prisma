@@ -66,9 +66,6 @@ model Payment {
   reference               String?
   createdAt               DateTime      @default(now())
   // Idempotency support: optional client-supplied key with 24-hour TTL.
-  // #1263: scoped to [merchantId, idempotencyKey] instead of a bare global
-  // unique — a global unique let two different merchants collide on the
-  // same client-chosen key string.
   idempotencyKey          String?
   idempotencyKeyExpiresAt DateTime?
   // FX conversion metadata (populated when convertTo is supplied at creation)
@@ -82,7 +79,6 @@ model Payment {
   @@index([merchantId, createdAt(sort: Desc)])
   @@index([merchantId, status, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
-  @@unique([merchantId, idempotencyKey])
   // #622 — supports the idempotency-key cleanup job's scan for expired keys.
   @@index([idempotencyKeyExpiresAt])
 }
@@ -279,15 +275,4 @@ model SettlementBatch {
   createdAt   DateTime     @default(now())
   processedAt DateTime?
   settlements Settlement[]
-}
-
-// #1263: persistent per-contract indexer position. Multi-contract indexing
-// (CONTRACT_IDS) currently has no durable cursor — each poll cycle re-derives
-// its starting point from IndexedEvent/the RPC's own position rather than
-// a dedicated row, which this model exists to back going forward.
-model IndexerCursor {
-  id         String   @id @default(cuid())
-  contractId String   @unique
-  lastLedger Int
-  updatedAt  DateTime @updatedAt
 }

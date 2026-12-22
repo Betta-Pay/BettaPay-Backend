@@ -54,7 +54,7 @@ export function createVerifyQuoteHandler(deps: VerifyQuoteDeps) {
             createErrorResponse(
               ErrorCodes.VALIDATION_ERROR,
               "Invalid request body",
-              err.errors,
+              err.issues,
             ),
           );
       }

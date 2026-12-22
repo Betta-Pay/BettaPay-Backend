@@ -26,144 +26,23 @@
  *   GET    /api/quote                — proxy to FX engine (timeout-aware)
  */
 
-import Fastify, {
-  type FastifyBaseLogger,
-  type FastifyRequest,
-  type FastifyReply,
-} from "fastify";
-import cors from "@fastify/cors";
-import fastifyJwt from "@fastify/jwt";
-import rateLimit from "@fastify/rate-limit";
-import compression from "@fastify/compress";
-import crypto from "crypto";
-import zlib from "zlib";
-import { Transform } from "stream";
-import { z } from "zod";
-import {
-  validateEnvOrExit,
-  type Env,
-  getPrismaLogLevels,
-  setupPrismaQueryLogging,
-  buildPrismaConnectionUrl,
-  applyReadReplicas,
-  connectWithRetry,
-  registerRequestId,
-  createLoggerOptions,
-  registerTracing,
-  createRedisClient,
-  waitForRedis,
-  runStartupChecks,
-  startRedisMemoryMonitor,
-  startMetricsServer,
-  logFeatureFlags,
-  startPrismaPoolMetricsCollector,
-  encryptField,
-  decryptField,
-  encryptSensitiveFields,
-  decryptSensitiveFields,
-  createValidationContext,
-  auditRouteAuthPolicy,
-  installCrashHandlers,
-  GoogleAuthBody,
-  withIdempotency,
-} from "@bettapay/validation";
-import * as promClient from "prom-client";
-import {
-  resolveRateLimitIdentity,
-  buildRateLimitKey,
-  buildIpRateLimitKey,
-  needsNestedIpLimit,
-  rateLimitIdentityOf,
-  type RateLimitRequestLike,
-} from "./rate-limit-key.js";
-import { checkDownstreamReadiness } from "./downstream-readiness.js";
-import { createFxClient } from "./clients/fx-client.js";
-import {
-  createIndexerClient,
-  type IndexerClient,
-} from "./clients/indexer-client.js";
-import { UpstreamReadTimeoutError } from "./upstream-fetch.js";
-import {
-  WalletChallengeStore,
-  WALLET_CHALLENGE_TTL_MS,
-} from "./wallet-challenge-store.js";
-import {
-  createSettlementClient,
-  SettlementEngineUnavailableError,
-} from "./clients/settlement-client.js";
-import {
-  CreateMerchantBody,
-  CreatePaymentBody,
-  StellarAddressSchema,
-  AMOUNT_PRECISION_ERROR,
-  CreateSettlementBody,
-  CreateSupportedAssetBody,
-  UpdateSupportedAssetBody,
-  UpdatePaymentStatusBody,
-  UpdateSettlementStatusBody,
-  createUpdateMerchantSettingsBody,
-  UpdateMerchantNameBody,
-  WalletVerifyBody,
-  AuthIpScoreQuery,
-  SettlementListQuery,
-  PaymentListQuery,
-  PAYMENTS_MAX_PAGE_SIZE,
-  PAYMENTS_DEFAULT_PAGE_SIZE,
-  PaginationQuery,
-  BulkCancelPaymentsBody,
-  UpdateMerchantKycBody,
-  PAYMENT_STATUS_TRANSITIONS,
-  SETTLEMENT_STATUS_TRANSITIONS,
-  isValidTransition,
-  createErrorResponse,
-  ErrorCodes,
-  registerErrorHandler,
-  registerServiceAuth,
-  createAdminApiKeyAuth,
-  createAuditLogger,
-  getClientIp,
-  parseTrustedProxyCount,
-  timingSafeStrEqual,
-  clearSharedRedisClients,
-  type AuditLogRequestLike,
-} from "@bettapay/validation";
-import type { Merchant } from "@prisma/client";
-import type { ApiResponse, PaginatedResponse } from "@bettapay/shared-types";
-import { buildPaginationMeta } from "@bettapay/shared-types";
-import { PrismaClient, Prisma } from "@prisma/client";
-import pg from "pg";
-import helmet from "@fastify/helmet";
-import { PrismaPg } from "@prisma/adapter-pg";
-import { fetchUpstream, UpstreamTimeoutError } from "./upstream-fetch.js";
-import {
-  CONNECTION_TIMEOUT_MS,
-  GATEWAY_TIMEOUT_CONFIG,
-  REQUEST_TIMEOUT_MS,
-} from "./timeout-config.js";
-import { Keypair, Networks } from "@stellar/stellar-sdk";
-import { OAuth2Client } from "google-auth-library";
-import { registerGatewayHealthRoutes } from "./health.js";
-import {
-  startAbandonedPaymentsCron,
-  stopAbandonedPaymentsCron,
-} from "./abandoned-payments-cron.js";
-import {
-  startIdempotencyKeyCleanupCron,
-  stopIdempotencyKeyCleanupCron,
-} from "./idempotency-key-cleanup-cron.js";
-import {
-  createWebhookQueue,
-  createWebhookWorker,
-  type WebhookJobData,
-} from "@bettapay/webhook-delivery";
-import { Queue } from "bullmq";
-import swagger from "@fastify/swagger";
-import { readServiceVersion } from "@bettapay/validation";
-import { MerchantCache, getCachedMerchant } from "@bettapay/validation";
+import Fastify, { FastifyRequest, FastifyReply } from 'fastify';
+import cors from '@fastify/cors';
+import fastifyJwt from '@fastify/jwt';
+import crypto from 'crypto';
+import { validateEnv } from '@bettapay/validation';
+import { 
+  CreateMerchantBody, 
+  CreatePaymentBody, 
+  CreateSettlementBody, 
+  AuthTokenBody 
+} from '@bettapay/validation';
+import { PrismaClient } from '@prisma/client';
+import { Redis } from 'ioredis';
+import { createAuthHardening } from './auth-hardening.js';
+import { createSettlementClient } from './clients/settlement-client.js';
 
-const googleOAuthClient = new OAuth2Client();
-
-declare module "fastify" {
+declare module 'fastify' {
   export interface FastifyInstance {
     authenticate: (
       request: FastifyRequest,
@@ -366,6 +245,11 @@ class DecompressedSizeLimitError extends Error {
     super("Decompressed request body exceeds the maximum allowed size");
   }
 }
+const prisma = new PrismaClient();
+const redis = new Redis(env.REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 1 });
+const authHardening = createAuthHardening(redis);
+const settlementClient = createSettlementClient(env.SETTLEMENT_ENGINE_URL);
+const allowedOrigins = new Set(env.ALLOWED_ORIGINS.split(',').map(o => o.trim()).filter(Boolean));
 
 class InvalidGzipStreamError extends Error {
   statusCode = 400;
@@ -420,10 +304,36 @@ export function readIdempotencyKey(
 ): string | null {
   const raw = request.headers["idempotency-key"];
   if (raw === undefined || raw === null || raw === "") return null;
-  if (Array.isArray(raw)) {
+  if (Array.isArray(raw) || typeof raw !== "string") {
     throw new IdempotencyKeyValidationError(
       "Idempotency-Key header must be a single string, multiple values are not allowed",
     );
+  }
+
+// Cookie/browser mutations must prove their origin. Bearer and service-token
+// callers are non-browser clients and do not have a browser Origin to check.
+fastify.addHook('onRequest', async (request, reply) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return;
+  const origin = request.headers.origin;
+  const hasCookie = Boolean(request.headers.cookie);
+  const hasServerAuth = Boolean(request.headers.authorization?.startsWith('Bearer ') || request.headers['x-service-token']);
+  const csrfCheck = request.headers['x-csrf-check'];
+  if (origin && !allowedOrigins.has(origin)) {
+    return reply.code(403).send({ error: 'Origin is not allowed' });
+  }
+  if (!origin && !csrfCheck && (!hasServerAuth || hasCookie)) {
+    return reply.code(403).send({ error: 'CSRF protection required' });
+  }
+});
+
+// Authentication hook
+fastify.decorate('authenticate', async function (request: FastifyRequest, reply: FastifyReply) {
+  try {
+    await request.jwtVerify();
+    await authHardening.updateAuthIpScore(request.ip, -1);
+  } catch (err) {
+    await authHardening.updateAuthIpScore(request.ip, 1);
+    reply.send(err);
   }
   if (typeof raw !== "string") {
     throw new IdempotencyKeyValidationError(
@@ -768,107 +678,6 @@ export function getDefaultPrisma(): PrismaClient {
 // a single payment creation request (#740).
 export const merchantCache = new MerchantCache();
 
-// Set by buildApp() when it creates the app's Redis client — shutdown()/start()
-// (defined after buildApp, at module scope) need it but don't have their own
-// handle on the instance buildApp created internally.
-let sharedRedis: ReturnType<typeof createRedisClient> | null = null;
-
-// --- Response logging hooks -------------------------------------------------
-const SENSITIVE_FIELDS = new Set([
-  "token",
-  "secret",
-  "secretHash",
-  "password",
-  "privateKey",
-  "secretKey",
-]);
-const CONTROL_CHARS_EXCEPT_NEWLINES_AND_TABS =
-  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
-
-function sanitizeString(value: string): string {
-  return value
-    .trim()
-    .replace(CONTROL_CHARS_EXCEPT_NEWLINES_AND_TABS, "")
-    .normalize("NFC");
-}
-
-export function sanitizeInput(value: unknown, seen = new WeakSet<object>()): unknown {
-  if (typeof value === "string") {
-    return sanitizeString(value);
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeInput(item, seen));
-  }
-
-  if (value && typeof value === "object") {
-    if (seen.has(value)) return value;
-    seen.add(value);
-
-    const record = value as Record<string, unknown>;
-    for (const [key, nestedValue] of Object.entries(record)) {
-      record[key] = sanitizeInput(nestedValue, seen);
-    }
-  }
-
-  return value;
-}
-
-export const QUERY_PARAM_CONTROL_CHARS_REGEX =
-  /[\u0000-\u0008\u000A-\u001F\u007F]/g;
-
-export function sanitizeParamString(value: string): string {
-  return value.replace(QUERY_PARAM_CONTROL_CHARS_REGEX, "");
-}
-
-export function sanitizeParamsValue(
-  value: unknown,
-  seen = new WeakSet<object>(),
-): unknown {
-  if (typeof value === "string") {
-    return sanitizeParamString(value);
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeParamsValue(item, seen));
-  }
-
-  if (value && typeof value === "object") {
-    if (seen.has(value)) return value;
-    seen.add(value);
-
-    const record = value as Record<string, unknown>;
-    for (const [key, nestedValue] of Object.entries(record)) {
-      record[key] = sanitizeParamsValue(nestedValue, seen);
-    }
-  }
-
-  return value;
-}
-
-function redactValue(value: any): any {
-  if (value === null || value === undefined) return value;
-  if (Array.isArray(value)) return value.map(redactValue);
-  if (typeof value === "object") return redactObject(value);
-  return value;
-}
-
-function redactObject(obj: Record<string, any>) {
-  const out: Record<string, any> = {};
-  for (const k of Object.keys(obj)) {
-    try {
-      if (SENSITIVE_FIELDS.has(k)) {
-        out[k] = "[REDACTED]";
-      } else {
-        out[k] = redactValue(obj[k]);
-      }
-    } catch (e) {
-      out[k] = "[REDACTION_ERROR]";
-    }
-  }
-  return out;
-}
-
 function hashSecret(secret: string): string {
   return crypto.createHash("sha256").update(secret).digest("hex");
 }
@@ -1090,248 +899,28 @@ export async function buildApp(opts: AppOptions = {}) {
     credentials: true,
   });
 
-  fastify.register(compression, {
-    threshold: 1024,
-  });
-
-  fastify.register(fastifyJwt, {
-    secret: env.JWT_SECRET,
-    sign: {
-      expiresIn: env.JWT_EXPIRES_IN,
-    },
-  });
-
-  await fastify.register(swagger, {
-    openapi: {
-      info: { title: "BettaPay API", version: SERVICE_VERSION },
-      servers: [{ url: "http://localhost:3000" }],
-    },
-  });
-
-  fastify.get(
-    "/api/docs/json",
-    {
-      config: { rateLimit: false },
-    },
-    async (_req, reply) => {
-      const doc = fastify.swagger() as {
-        paths?: Record<string, unknown>;
-      };
-      return reply.send(doc);
-    },
-  );
-
-  // Rate limiting: global default and route overrides.
-  // Issue #559 — the primary bucket is keyed per authenticated merchant
-  // (falling back to the client IP for anonymous traffic) so merchants
-  // sharing one NAT address cannot throttle each other.
-  const GLOBAL_RATE_LIMIT_MAX = 1000;
-  const isRateLimitDisabled = () =>
-    process.env.RATE_LIMIT_ENABLED === 'false' || process.env.RATE_LIMIT_ENABLED === '0';
-
-  const rateLimitVerify = (token: string): unknown =>
-    (fastify.jwt as { verify: (t: string) => unknown }).verify(token);
-
-  const merchantKeyGenerator = (request: any): string =>
-    buildRateLimitKey(
-      rateLimitIdentityOf(request as RateLimitRequestLike, rateLimitVerify),
-    );
-
-  const redis = opts.redis ?? createRedisClient(env.REDIS_URL, fastify.log);
-  sharedRedis = redis;
-
-  // Rate-limit plugin backs `createRateLimit` and (via the shared Redis store)
-  // keeps counters consistent across replicas. `global: false` keeps the
-  // plugin's own per-route enforcement off so the merchant-aware hooks below
-  // remain the single increment point (Issue #559) — one counter per request.
-  await fastify.register(rateLimit, {
-    global: false,
-    redis,
-    skipOnError: true,
-    max: GLOBAL_RATE_LIMIT_MAX,
-    timeWindow: "1 minute",
-    keyGenerator: merchantKeyGenerator,
-    errorResponseBuilder: (_request: any, context: { after: string }) =>
-      ({
-        statusCode: 429,
-        ...createErrorResponse(
-          ErrorCodes.RATE_LIMITED,
-          `Rate limit exceeded, retry in ${context.after}`,
-        ),
-      }) as any,
-    addHeaders: {
-      "x-ratelimit-limit": true,
-      "x-ratelimit-remaining": true,
-      "x-ratelimit-reset": true,
-      "retry-after": true,
-    },
-  });
-
-  // Primary rate-limit enforcement. One checker per route, keyed by merchant
-  // (Issue #559). Like the plugin's global:true contract — and the onSend
-  // header writer below — every route is limited unless it opts out via
-  // `config: { rateLimit: false }`; routes without an explicit override use
-  // the global max. On success the request passes through and the result is
-  // stashed on the request so onSend can emit X-RateLimit-* headers without a
-  // second increment. On exhaustion we 429 here with the gateway error
-  // envelope and a Retry-After, mirroring the plugin's 429 header shape.
-  const GLOBAL_LIMITER_KEY = {};
-  const primaryLimiters = new WeakMap<
-    object,
-    (req: any) => Promise<{
-      isExceeded?: boolean;
-      max?: number;
-      remaining?: number;
-      ttlInSeconds?: number;
-    }>
-  >();
-  const rateLimitResults = new WeakMap<
-    object,
-    { max?: number; remaining?: number; ttlInSeconds?: number }
-  >();
-  fastify.addHook("onRequest", async (request: any, reply: any) => {
-    if (isRateLimitDisabled()) return;
-    const routeConfig = request.routeOptions?.config as
-      | { rateLimit?: false | Record<string, unknown> }
-      | undefined;
-    if (routeConfig?.rateLimit === false) return;
-
-    const limiterKey = routeConfig ?? GLOBAL_LIMITER_KEY;
-    let checkPrimary = primaryLimiters.get(limiterKey);
-    if (!checkPrimary) {
-      const override =
-        routeConfig && typeof routeConfig.rateLimit === "object"
-          ? routeConfig.rateLimit
-          : {};
-      checkPrimary = fastify.createRateLimit({
-        max: GLOBAL_RATE_LIMIT_MAX,
-        timeWindow: "1 minute",
-        ...override,
-        keyGenerator: merchantKeyGenerator,
-      }) as (req: any) => Promise<{
-        isExceeded?: boolean;
-        max?: number;
-        remaining?: number;
-        ttlInSeconds?: number;
-      }>;
-      primaryLimiters.set(limiterKey, checkPrimary);
-    }
-
-    const result = await checkPrimary(request);
-    rateLimitResults.set(request, {
-      max: result.max,
-      remaining: result.remaining,
-      ttlInSeconds: result.ttlInSeconds,
+// Settlements
+fastify.post('/api/settlements', { preValidation: [fastify.authenticate] }, async (request, reply) => {
+  try {
+    const d = CreateSettlementBody.parse(request.body);
+    const items = d.items
+      ? d.items.map(item => ({ merchantId: item.merchantId ?? d.merchantId!, amount: item.amount!, asset: item.asset! }))
+      : [{ merchantId: d.merchantId!, amount: d.amount!, asset: d.asset! }];
+    const engineResult = d.items
+      ? await settlementClient.createBulk(items)
+      : await settlementClient.createSingle(items[0]);
+    const settlement = await prisma.settlement.create({
+      data: {
+        id: 'set_' + crypto.randomUUID().replace(/-/g, ''),
+        merchantId: items[0].merchantId,
+        totalAmount: items.reduce((total, item) => total + Number(item.amount), 0).toFixed(6),
+        asset: items[0].asset,
+        status: 'pending',
+      }
     });
-    if (result.isExceeded === true) {
-      const ttl = result.ttlInSeconds ?? 60;
-      const max =
-        typeof result.max === "number" ? result.max : GLOBAL_RATE_LIMIT_MAX;
-      return reply
-        .code(429)
-        .header("X-RateLimit-Limit", max)
-        .header("X-RateLimit-Remaining", 0)
-        .header("X-RateLimit-Reset", ttl)
-        .header("Retry-After", String(ttl))
-        .send({
-          statusCode: 429,
-          ...createErrorResponse(
-            ErrorCodes.RATE_LIMITED,
-            "Rate limit exceeded, retry later",
-          ),
-        });
-    }
-  });
-  // Issue #559 — nested per-IP ceiling for authenticated traffic. Anonymous
-  // requests already live in the IP bucket via the primary key; authenticated
-  // requests get a second, looser check against their address so one address
-  // cannot multiply its allowance by minting merchant tokens. The ceiling is
-  // the roomier of the global and route limits so the primary bucket — not
-  // the ceiling — is what a merchant normally exhausts first. Checkers are
-  // cached per ceiling value; each carries its own store.
-  const nestedIpCheckers = new Map<
-    number,
-    (req: any) => Promise<{ isExceeded?: boolean; ttlInSeconds?: number }>
-  >();
-  fastify.addHook("onRequest", async (request: any, reply: any) => {
-    if (isRateLimitDisabled()) return;
-    const routeConfig = request.routeOptions?.config as
-      | { rateLimit?: false | Record<string, unknown> }
-      | undefined;
-    if (routeConfig?.rateLimit === false) return;
-
-    const identity = rateLimitIdentityOf(
-      request as RateLimitRequestLike,
-      rateLimitVerify,
-    );
-    if (!needsNestedIpLimit(identity)) return;
-
-    const routeMax =
-      routeConfig &&
-      typeof routeConfig.rateLimit === "object" &&
-      typeof (routeConfig.rateLimit as any).max === "number"
-        ? (routeConfig.rateLimit as any).max
-        : GLOBAL_RATE_LIMIT_MAX;
-    const ceiling = Math.max(routeMax, GLOBAL_RATE_LIMIT_MAX);
-
-    let checkNestedIpLimit = nestedIpCheckers.get(ceiling);
-    if (!checkNestedIpLimit) {
-      checkNestedIpLimit = fastify.createRateLimit({
-        max: ceiling,
-        timeWindow: "1 minute",
-        keyGenerator: (req: any) =>
-          buildIpRateLimitKey(
-            rateLimitIdentityOf(req as RateLimitRequestLike, rateLimitVerify),
-          ),
-      }) as (req: any) => Promise<{
-        isExceeded?: boolean;
-        ttlInSeconds?: number;
-      }>;
-      nestedIpCheckers.set(ceiling, checkNestedIpLimit);
-    }
-
-    const result = await checkNestedIpLimit(request);
-    if (result.isExceeded === true) {
-      return reply
-        .code(429)
-        .header("Retry-After", String(result.ttlInSeconds ?? 60))
-        .send(
-          createErrorResponse(
-            ErrorCodes.RATE_LIMITED,
-            "Rate limit exceeded for this address",
-          ),
-        );
-    }
-  });
-
-  // Exposes standard X-RateLimit-* response headers on every rate-limited
-  // route, sourced from the primary limiter's result (already counted once in
-  // the onRequest hook above) so the headers and the 429 threshold always
-  // describe the same bucket. Routes opted out via
-  // `config: { rateLimit: false }` (e.g. health checks) are skipped.
-
-  function parseWindowToSeconds(window: string | number | undefined): number {
-    if (typeof window === 'number') {
-      return Math.max(1, Math.floor(window / 1000));
-    }
-    if (!window || typeof window !== 'string') {
-      return 60;
-    }
-    const str = window.trim().toLowerCase();
-    if (str.includes('minute') || str.includes('m')) {
-      const num = parseInt(str, 10);
-      return (isNaN(num) ? 1 : num) * 60;
-    }
-    if (str.includes('hour') || str.includes('h')) {
-      const num = parseInt(str, 10);
-      return (isNaN(num) ? 1 : num) * 3600;
-    }
-    if (str.includes('second') || str.includes('s')) {
-      const num = parseInt(str, 10);
-      return isNaN(num) ? 1 : num;
-    }
-    const num = parseInt(str, 10);
-    return isNaN(num) ? 60 : Math.max(1, Math.floor(num / 1000));
+    return reply.code(201).send({ settlement, engine: engineResult });
+  } catch (error) {
+    return reply.code(400).send({ error: 'Invalid request payload' });
   }
 
   fastify.addHook(
@@ -1652,14 +1241,25 @@ export async function buildApp(opts: AppOptions = {}) {
       },
     });
 
-  if (typeof (domainEvents as any)?.on === "function") {
-    (domainEvents as any).on("error", (err: unknown) => {
-      fastify.log.warn({ err }, "domain-events queue error (non-fatal)");
+const start = async () => {
+  try {
+    // Seed admin merchant
+    await prisma.merchant.upsert({
+      where: { id: env.ADMIN_ADDRESS },
+      update: {},
+      create: {
+        id: env.ADMIN_ADDRESS,
+        name: 'BettaPay Merchant LLC',
+        ownerId: 'admin-user-001',
+        settings: { preferredAsset: 'USDC', autoSettle: true },
+        kycStatus: 'verified',
+      }
     });
-  }
-  if ((domainEvents as any)?.connection) {
-    (domainEvents as any).connection.on("error", () => {});
-  }
+    await prisma.supportedAsset.upsert({
+      where: { asset: 'USDC' },
+      update: {},
+      create: { asset: 'USDC', enabled: true, requiresKyb: false },
+    });
 
   // Release the Redis connection when the app closes so tests (and workers)
   // don't leak sockets and hang the process.

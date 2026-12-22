@@ -445,93 +445,64 @@ export const CreateMerchantBody = z.object({
     .optional(),
 });
 
-export const CreatePaymentBody = z
-  .object({
-    merchantId: MerchantIdSchema,
-    amount: AmountString,
-    asset: CurrencyCode,
-    convertTo: CurrencyCode.optional(),
-    // #763 — free-form optionals previously relied on the global trim with no
-    // length caps, so oversized strings hit DB limits as 500s instead of 400s.
-    payerId: z.string().max(128, "payerId must not exceed 128 characters").optional(),
-    reference: z.string().max(255, "reference must not exceed 255 characters").optional(),
-    idempotencyKey: IdempotencyKeySchema.optional(),
-  })
-  .superRefine((data, ctx) => addAmountPrecisionIssue(data.amount, data.asset, ctx));
+export const CreatePaymentBody = z.object({
+  merchantId: z.string().min(1, 'merchantId is required'),
+  amount: z.string().regex(/^\d+(\.\d+)?$/, 'amount must be a numeric string'),
+  asset: z.string().min(1, 'asset is required'),
+  payerId: z.string().optional(),
+  reference: z.string().optional(),
+  idempotencyKey: z.string().min(1).max(255).optional(),
+});
 
-export const CreateSettlementBody = z
-  .object({
-    merchantId: MerchantIdSchema,
-    amount: SettlementAmountString.optional(),
-    asset: CurrencyCode.optional(),
-    items: z
-      .array(
-        z.object({
-          amount: SettlementAmountString,
-          asset: CurrencyCode,
-        }),
-      )
-      .optional(),
-    idempotencyKey: IdempotencyKeySchema.optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (data.amount && data.asset) addAmountPrecisionIssue(data.amount, data.asset, ctx);
-    data.items?.forEach((item, index) =>
-      addAmountPrecisionIssue(item.amount, item.asset, ctx, ["items", index, "amount"]),
-    );
-  })
-  .refine(
-    (data) => {
-      // Either single amount/asset OR items array must be provided, not both
-      const hasSingleAsset = data.amount && data.asset;
-      const hasItems = data.items && data.items.length > 0;
-      return (hasSingleAsset && !hasItems) || (!hasSingleAsset && hasItems);
-    },
-    {
-      message: "Provide either amount/asset OR items array, not both",
-    },
-  );
+export const CreateSettlementItem = z.object({
+  merchantId: z.string().min(1, 'merchantId is required'),
+  amount: z.string().regex(/^\d+(\.\d+)?$/, 'amount must be a numeric string'),
+  asset: z.string().min(1, 'asset is required'),
+});
 
-export const BulkSettlementBody = z
-  .object({
-    merchantId: MerchantIdSchema,
-    settlements: z.array(
-      z.object({
-        amount: SettlementAmountString,
-        asset: CurrencyCode,
-      }),
-    ),
-  })
-  .superRefine((data, ctx) => {
-    data.settlements.forEach((item, index) =>
-      addAmountPrecisionIssue(item.amount, item.asset, ctx, ["settlements", index, "amount"]),
-    );
-  });
+export const CreateSettlementBody = z.object({
+  merchantId: z.string().min(1, 'merchantId is required').optional(),
+  amount: z.string().regex(/^\d+(\.\d+)?$/, 'amount must be a numeric string').optional(),
+  asset: z.string().min(1, 'asset is required').optional(),
+  items: z.array(CreateSettlementItem.partial({ merchantId: true })).min(1).optional(),
+}).superRefine((body, ctx) => {
+  if (!body.items && (!body.merchantId || !body.amount || !body.asset)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'amount and asset are required for a single settlement' });
+  }
+  if (body.items && body.items.some(item => !item.merchantId && !body.merchantId)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'merchantId is required for settlement items' });
+  }
+});
 
 export const AuthTokenBody = z.object({
-  merchantId: StellarAddressSchema,
-  secret: z.string().min(1, "secret is required"),
+  merchantId: z.string().min(1, 'merchantId is required'),
+  secret: z.string().min(1, 'secret is required'),
+});
+
+export const BulkCancelPaymentsBody = z.object({
+  paymentIds: z.array(z.string().min(1)).min(1).max(100),
 });
 
 export const AuthIpScoreQuery = z.object({
-  ip: z.string().min(1, "ip is required"),
+  ip: z.string().min(1, 'ip is required'),
 });
 
-export const WebhookTestStatus = z.enum(["success", "failed"]);
+export const RateOverrideBody = z.object({
+  rates: z.record(z.string(), z.number().positive()),
+});
 
+export const WebhookTestStatus = z.enum(['success', 'failed']);
 export const WebhookTestPayloadSchema = z.object({
-  type: z.literal("test"),
+  type: z.literal('test'),
   timestamp: isoDateString,
   subscriptionId: idSchema,
   test: z.literal(true),
 });
-
 export const WebhookTestResultSchema = z.object({
   success: z.boolean(),
   statusCode: z.number().int().min(100).max(599).optional(),
   error: z.string().optional(),
 });
-
 export const WebhookSubscriptionSchema = z.object({
   id: idSchema,
   url: z.string().url(),
@@ -543,149 +514,8 @@ export const WebhookSubscriptionSchema = z.object({
   lastTestStatus: WebhookTestStatus.nullable().optional(),
   lastTestStatusCode: z.number().int().min(100).max(599).nullable().optional(),
 });
-
-// A payment may only be moved into a terminal state. `initiated` is never an
-// accepted target (payments start there at creation), so it is excluded here.
 export const UpdatePaymentStatusBody = z.object({
-  status: z.enum(["completed", "failed", "cancelled"]),
-});
-
-export const UpdateSettlementStatusBody = z.object({
-  status: z.enum(["processing", "completed", "failed"]),
-});
-export type UpdateSettlementStatusBody = z.infer<
-  typeof UpdateSettlementStatusBody
->;
-
-// ─── Status transition state machines ─────────────────────────────────────────
-// These maps define which status transitions are valid for payments and
-// settlements. Any transition not in the map is rejected with 422.
-
-export const PAYMENT_STATUS_TRANSITIONS: Record<string, readonly string[]> = {
-  initiated: ["completed", "failed", "cancelled"],
-  completed: [],
-  failed: [],
-  cancelled: [],
-};
-
-export const SETTLEMENT_STATUS_TRANSITIONS: Record<string, readonly string[]> =
-  {
-    pending: ["processing", "failed"],
-    processing: ["completed", "failed"],
-    completed: [],
-    failed: [],
-  };
-
-export function isValidTransition(
-  transitions: Record<string, readonly string[]>,
-  from: string,
-  to: string,
-): boolean {
-  const allowed = transitions[from] ?? [];
-  return allowed.includes(to);
-}
-
-// Per-merchant fee rule configuration. feeBps is basis points (1% = 100 bps),
-// capped at 10000 (100%). Unknown keys are stripped; the route merges these into
-// the merchant's existing settings rather than replacing them.
-
-/**
- * Builds the UpdateMerchantSettingsBody schema with env-aware webhook URL
- * validation. Pass `nodeEnv` explicitly in tests; omit in production.
- *
- * @envSpecific HTTPS is enforced for `webhookUrl` in production.
- */
-export function createUpdateMerchantSettingsBody(nodeEnv?: string) {
-  return z.object({
-    feeBps: z.number().int().min(0).max(10000).optional(),
-    maxFeeBps: z.number().int().min(0).max(10000).optional(),
-    maxFeeThreshold: z
-      .string()
-      .regex(/^\d+(\.\d+)?$/, "maxFeeThreshold must be a numeric string")
-      .optional(),
-    tier: z.string().optional(),
-    minSettlementAmount: z
-      .string()
-      .regex(/^\d+(\.\d+)?$/, "minSettlementAmount must be a numeric string")
-      .optional(),
-    maxSettlementAmount: z
-      .string()
-      .regex(/^\d+(\.\d+)?$/, "maxSettlementAmount must be a numeric string")
-      .optional(),
-    dailySettlementLimit: z
-      .string()
-      .regex(/^\d+(\.\d+)?$/, "dailySettlementLimit must be a numeric string")
-      .optional(),
-    // Uses createWebhookUrlSchema so HTTPS is enforced in production and
-    // HTTP is allowed in development/test — env-aware via envAwareSchema.
-    webhookUrl: createWebhookUrlSchema(nodeEnv).optional(),
-    // Custom headers (idempotency keys, auth tokens, etc.) sent with every
-    // settlement webhook delivery attempt, including retries (#569).
-    webhookHeaders: WebhookHeadersSchema.optional(),
-  });
-}
-
-/**
- * Static UpdateMerchantSettingsBody schema — reads NODE_ENV from the process
- * environment at import time.
- */
-export const UpdateMerchantSettingsBody = createUpdateMerchantSettingsBody();
-export type UpdateMerchantSettingsBody = z.infer<typeof UpdateMerchantSettingsBody>;
-
-export const UpdateMerchantNameBody = z.object({
-  name: z.string().min(2, "Name must be at least 2 characters"),
-});
-export type UpdateMerchantNameBody = z.infer<typeof UpdateMerchantNameBody>;
-
-export const KycStatusEnum = z.enum([
-  "unverified",
-  "pending",
-  "verified",
-  "rejected",
-]);
-export type KycStatusEnum = z.infer<typeof KycStatusEnum>;
-
-export const UpdateMerchantKycBody = z.object({
-  kycStatus: KycStatusEnum,
-});
-export type UpdateMerchantKycBody = z.infer<typeof UpdateMerchantKycBody>;
-
-export const SupportedAssetSchema = z.object({
-  code: z.string().min(1),
-  contractId: z.string().min(1),
-  decimals: z.number().int().min(0),
-  name: z.string().min(1),
-  isActive: z.boolean(),
-});
-export type SupportedAsset = z.infer<typeof SupportedAssetSchema>;
-
-export const RateOverrideBody = z.object({
-  rates: z.record(z.string(), z.number().positive()),
-});
-export type RateOverrideBody = z.infer<typeof RateOverrideBody>;
-
-export const CreateSupportedAssetBody = z.object({
-  code: z.string().min(1),
-  contractId: z.string().min(1),
-  decimals: z.number().int().min(0),
-  name: z.string().min(1),
-  isActive: z.boolean().default(true),
-});
-export type CreateSupportedAssetBody = z.infer<typeof CreateSupportedAssetBody>;
-
-export const UpdateSupportedAssetBody = z.object({
-  contractId: z.string().min(1).optional(),
-  decimals: z.number().int().min(0).optional(),
-  name: z.string().min(1).optional(),
-  isActive: z.boolean().optional(),
-});
-export type UpdateSupportedAssetBody = z.infer<typeof UpdateSupportedAssetBody>;
-
-export const BulkCancelPaymentsBody = z.object({
-  paymentIds: z
-    .array(z.string().min(1))
-    .min(1, "At least one payment ID is required")
-    .max(100, "Maximum 100 payment IDs allowed"),
+  status: z.enum(['completed', 'failed', 'cancelled']),
 });
 export type BulkCancelPaymentsBody = z.infer<typeof BulkCancelPaymentsBody>;
 
@@ -789,7 +619,7 @@ export type DateRangeQuery = z.infer<typeof DateRangeQuery>;
 export type CreateMerchantBody = z.infer<typeof CreateMerchantBody>;
 export type CreatePaymentBody = z.infer<typeof CreatePaymentBody>;
 export type CreateSettlementBody = z.infer<typeof CreateSettlementBody>;
-export type BulkSettlementBody = z.infer<typeof BulkSettlementBody>;
+export type CreateSettlementItem = z.infer<typeof CreateSettlementItem>;
 export type AuthTokenBody = z.infer<typeof AuthTokenBody>;
 export type AuthIpScoreQuery = z.infer<typeof AuthIpScoreQuery>;
 export type WebhookTestStatus = z.infer<typeof WebhookTestStatus>;
