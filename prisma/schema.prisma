@@ -21,17 +21,28 @@ enum SettlementStatus {
 }
 
 enum KycStatus {
+  unverified
   pending
   verified
   rejected
+}
+
+// #317 — Merchant suspension status. Backfilled to 'active' for existing rows
+// by the add_merchant_status migration.
+enum MerchantStatus {
+  active
+  suspended
 }
 
 model Merchant {
   id          String         @id
   name        String
   ownerId     String
-  kycStatus   KycStatus @default(pending)
-  createdAt   DateTime     @default(now())
+  createdAt   DateTime       @default(now())
+  deletedAt   DateTime?
+  // #317 — Merchant suspension status. Existing rows are backfilled to
+  // 'active' by the add_merchant_status migration.
+  status      MerchantStatus @default(active)
   settings    Json?
   secretHash  String?
   kycStatus   KycStatus      @default(unverified)
@@ -43,23 +54,33 @@ model Merchant {
 }
 
 model Payment {
-  id         String        @id
-  merchantId String
-  merchant   Merchant      @relation(fields: [merchantId], references: [id])
-  payerId    String?
-  amount     Decimal       @db.Decimal(18, 6)
-  asset      String
-  status     PaymentStatus @default(initiated)
-  reference  String?
-  idempotencyKey String? @unique
-  createdAt  DateTime      @default(now())
-}
+  id                      String        @id
+  merchantId              String
+  merchant                Merchant      @relation(fields: [merchantId], references: [id])
+  payerId                 String?
+  // #1263: widened from Decimal(18,6) — 6 decimal places truncated XLM/USDC
+  // amounts, which use 7-decimal stroops (ASSET_DECIMALS).
+  amount                  Decimal       @db.Decimal(19, 7)
+  asset                   String
+  status                  PaymentStatus @default(initiated)
+  reference               String?
+  createdAt               DateTime      @default(now())
+  // Idempotency support: optional client-supplied key with 24-hour TTL.
+  idempotencyKey          String?
+  idempotencyKeyExpiresAt DateTime?
+  // FX conversion metadata (populated when convertTo is supplied at creation)
+  convertTo               String?
+  convertedAmount         String?
+  fxRate                  String?
+  fxQuoteId               String?
+  fxQuoteExpiresAt        DateTime?
 
-model SupportedAsset {
-  asset       String   @id
-  enabled     Boolean  @default(true)
-  requiresKyb Boolean  @default(false)
-  createdAt   DateTime @default(now())
+  @@unique([merchantId, idempotencyKey])
+  @@index([merchantId, createdAt(sort: Desc)])
+  @@index([merchantId, status, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  // #622 — supports the idempotency-key cleanup job's scan for expired keys.
+  @@index([idempotencyKeyExpiresAt])
 }
 
 model Settlement {
@@ -254,15 +275,4 @@ model SettlementBatch {
   createdAt   DateTime     @default(now())
   processedAt DateTime?
   settlements Settlement[]
-}
-
-// #1263: persistent per-contract indexer position. Multi-contract indexing
-// (CONTRACT_IDS) currently has no durable cursor — each poll cycle re-derives
-// its starting point from IndexedEvent/the RPC's own position rather than
-// a dedicated row, which this model exists to back going forward.
-model IndexerCursor {
-  id         String   @id @default(cuid())
-  contractId String   @unique
-  lastLedger Int
-  updatedAt  DateTime @updatedAt
 }

@@ -33,6 +33,7 @@ interface CacheEntry<T> {
 
 export class MerchantCache<T = Record<string, unknown>> {
   private store = new Map<string, CacheEntry<T>>();
+  private redis?: SharedRedisClient;
   private ttlMs: number;
   private maxEntriesLimit: number;
 
@@ -86,6 +87,14 @@ export class MerchantCache<T = Record<string, unknown>> {
 
   invalidate(id: string): void {
     this.store.delete(id);
+  }
+
+  getRedis(): SharedRedisClient | undefined {
+    return this.redis;
+  }
+
+  setRedis(redis: SharedRedisClient): void {
+    this.redis = redis;
   }
 
   async invalidateShared(id: string): Promise<void> {

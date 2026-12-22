@@ -3,7 +3,19 @@
  * Provides helpers for interacting with the Stellar blockchain
  */
 
-import { StrKey, Keypair, Asset, Operation, xdr, type OperationType } from '@stellar/stellar-sdk';
+import {
+  StrKey,
+  Keypair,
+  Asset,
+  Operation,
+  xdr,
+  Networks,
+  Contract,
+  TransactionBuilder,
+  nativeToScVal,
+  rpc as sorobanRpc,
+  type OperationType,
+} from '@stellar/stellar-sdk';
 
 type Amount = string;
 type Stroops = string;

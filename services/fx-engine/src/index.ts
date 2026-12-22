@@ -58,6 +58,7 @@ import { closeWorkerWithTimeout, trackActiveJob } from "@bettapay/worker-shutdow
 import {
   createHistoryQuerySchema,
   createQuoteQuerySchema,
+  createVerifyQuoteBodySchema,
   resolveFxQuoteBodyLimit,
 } from "./validation.js";
 import {
@@ -74,6 +75,7 @@ const env = validateEnvOrExit(process.env, undefined, "fx-engine");
 const PORT = Number(process.env.PORT ?? "3002");
 const startTime = Date.now();
 const SERVICE_VERSION = readServiceVersion(import.meta.url);
+const VerifyQuoteBody = createVerifyQuoteBodySchema();
 
 // ── Fallback / seed rates (issue #47) ──────────────────────────────────────
 // Used on first startup before the external API responds, and whenever the
@@ -355,8 +357,8 @@ function isValidRateApiUrl(urlString: string): boolean {
 //   { "<asset-id>": { "<vs-currency>": <price> } }
 // e.g. { "usd-coin": { "ngn": 1545.5 } }
 //
-We map the known asset ids to the keys in cache.rates (USDC, EURT, NGN).
-Any asset id missing from the response is left at its previous value.
+// We map the known asset ids to the keys in cache.rates (USDC, EURT, NGN).
+// Any asset id missing from the response is left at its previous value.
 
 const RATE_FETCH_TIMEOUT_MS = 10_000;
 const ASSET_ID_TO_KEY: Record<string, string> = {

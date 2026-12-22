@@ -244,7 +244,7 @@ class DecompressedSizeLimitError extends Error {
   constructor() {
     super("Decompressed request body exceeds the maximum allowed size");
   }
-});
+}
 const prisma = new PrismaClient();
 const redis = new Redis(env.REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 1 });
 const authHardening = createAuthHardening(redis);
@@ -298,6 +298,17 @@ export class IdempotencyKeyValidationError extends Error {
     this.name = "IdempotencyKeyValidationError";
   }
 }
+
+export function readIdempotencyKey(
+  request: FastifyRequest | { headers: Record<string, unknown>; raw?: { rawHeaders?: string[] } },
+): string | null {
+  const raw = request.headers["idempotency-key"];
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (Array.isArray(raw) || typeof raw !== "string") {
+    throw new IdempotencyKeyValidationError(
+      "Idempotency-Key header must be a single string, multiple values are not allowed",
+    );
+  }
 
 // Cookie/browser mutations must prove their origin. Bearer and service-token
 // callers are non-browser clients and do not have a browser Origin to check.
@@ -666,40 +677,6 @@ export function getDefaultPrisma(): PrismaClient {
 // Merchant cache: avoids repeated DB reads for the same merchant during
 // a single payment creation request (#740).
 export const merchantCache = new MerchantCache();
-
-// Payments
-fastify.post('/api/payments', { preValidation: [fastify.authenticate] }, async (request, reply) => {
-  try {
-    const d = CreatePaymentBody.parse(request.body);
-    const asset = await prisma.supportedAsset.findFirst({ where: { asset: d.asset, enabled: true } });
-    if (!asset) return reply.code(400).send({ error: 'Asset is not supported or enabled' });
-    const merchant = await prisma.merchant.findUnique({ where: { id: d.merchantId } });
-    if (!merchant) return reply.code(404).send({ error: 'Merchant not found' });
-    if (asset.requiresKyb && merchant.kycStatus !== 'verified') {
-      return reply.code(403).send({ error: 'Merchant KYC verification is required for this asset' });
-    }
-    const idempotencyKey = (request.headers['idempotency-key'] as string | undefined) ?? d.idempotencyKey;
-    if (idempotencyKey) {
-      const existing = await prisma.payment.findUnique({ where: { idempotencyKey } });
-      if (existing) return reply.code(200).send(existing);
-    }
-    const payment = await prisma.payment.create({
-      data: {
-        id: 'pay_' + crypto.randomUUID().replace(/-/g, ''),
-        merchantId: d.merchantId,
-        payerId: d.payerId,
-        amount: d.amount,
-        asset: d.asset,
-        reference: d.reference,
-        idempotencyKey,
-        status: 'initiated',
-      }
-    } catch (e) {
-      out[k] = "[REDACTION_ERROR]";
-    }
-  }
-  return out;
-}
 
 function hashSecret(secret: string): string {
   return crypto.createHash("sha256").update(secret).digest("hex");

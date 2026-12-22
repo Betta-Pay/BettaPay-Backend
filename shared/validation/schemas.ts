@@ -478,6 +478,45 @@ export const AuthTokenBody = z.object({
   merchantId: z.string().min(1, 'merchantId is required'),
   secret: z.string().min(1, 'secret is required'),
 });
+
+export const BulkCancelPaymentsBody = z.object({
+  paymentIds: z.array(z.string().min(1)).min(1).max(100),
+});
+
+export const AuthIpScoreQuery = z.object({
+  ip: z.string().min(1, 'ip is required'),
+});
+
+export const RateOverrideBody = z.object({
+  rates: z.record(z.string(), z.number().positive()),
+});
+
+export const WebhookTestStatus = z.enum(['success', 'failed']);
+export const WebhookTestPayloadSchema = z.object({
+  type: z.literal('test'),
+  timestamp: isoDateString,
+  subscriptionId: idSchema,
+  test: z.literal(true),
+});
+export const WebhookTestResultSchema = z.object({
+  success: z.boolean(),
+  statusCode: z.number().int().min(100).max(599).optional(),
+  error: z.string().optional(),
+});
+export const WebhookSubscriptionSchema = z.object({
+  id: idSchema,
+  url: z.string().url(),
+  createdAt: isoDateString,
+  signingSecret: z.string().nullable().optional(),
+  merchantId: z.string().nullable().optional(),
+  headers: WebhookHeadersSchema.nullable().optional(),
+  lastTestedAt: isoDateString.nullable().optional(),
+  lastTestStatus: WebhookTestStatus.nullable().optional(),
+  lastTestStatusCode: z.number().int().min(100).max(599).nullable().optional(),
+});
+export const UpdatePaymentStatusBody = z.object({
+  status: z.enum(['completed', 'failed', 'cancelled']),
+});
 export type BulkCancelPaymentsBody = z.infer<typeof BulkCancelPaymentsBody>;
 
 export const PaginationQuery = z.object({

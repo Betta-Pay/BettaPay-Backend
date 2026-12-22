@@ -31,7 +31,8 @@
     "cross-env": "^7.0.3",
     "dotenv": "^17.4.2",
     "prettier": "^3.1.1",
-    "prisma": "7.8.0",
+    "prisma": "^7.8.0",
+    "tape": "^5.9.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.3.3"
   },
